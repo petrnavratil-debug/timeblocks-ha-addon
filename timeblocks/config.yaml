@@ -1,0 +1,31 @@
+name: "TimeBlocks – Časové bločky"
+version: "0.1.0"
+slug: "timeblocks"
+description: "Jednoduché vizuální nastavování automatizací pomocí časových bločků (od kdy do kdy)."
+arch:
+  - amd64
+  - aarch64
+  - armv7
+  - armhf
+  - i386
+init: false
+startup: application
+boot: auto
+ingress: true
+ingress_port: 8099
+panel_icon: "mdi:timeline-clock-outline"
+panel_title: "Časové bločky"
+homeassistant_api: true
+hassio_api: true
+ports:
+  8099/tcp: null
+ports_description:
+  8099/tcp: "Volitelný přímý webový přístup (jinak funguje přes Ingress v HA)"
+options:
+  check_interval_seconds: 15
+  reconcile_on_startup: false
+  language: "cs"
+schema:
+  check_interval_seconds: "int(5,60)"
+  reconcile_on_startup: "bool"
+  language: "list(cs|en)"

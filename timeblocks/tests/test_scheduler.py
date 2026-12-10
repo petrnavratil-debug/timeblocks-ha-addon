@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+
+from app.ha_client import HomeAssistantClient
+from app.models import (
+    BlockAction,
+    ConditionRule,
+    Schedule,
+    ScheduleCreate,
+    TemperatureRule,
+    TimeBlock,
+)
+from app.scheduler import (
+    TimeBlockScheduler,
+    evaluate_condition_rule,
+    evaluate_temperature_gate,
+    find_active_block,
+    is_block_active_at,
+    resolve_block_minutes,
+)
+from app.storage import JsonStorage
+
+
+def dt(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
+    return datetime(year, month, day, hour, minute)
+
+
+def test_same_day_block_boundaries() -> None:
+    # 2026-12-07 is Monday (weekday=0)
+    block = TimeBlock(start_time="08:00", end_time="10:00", days=[0])
+    assert is_block_active_at(block, dt(2026, 12, 7, 7, 59)) is False
+    assert is_block_active_at(block, dt(2026, 12, 7, 8, 0)) is True
+    assert is_block_active_at(block, dt(2026, 12, 7, 9, 59)) is True
+    assert is_block_active_at(block, dt(2026, 12, 7, 10, 0)) is False
+    # Tuesday (weekday=1) should be inactive
+    assert is_block_active_at(block, dt(2026, 12, 8, 8, 30)) is False
+
+
+def test_end_2400_block() -> None:
+    block = TimeBlock(start_time="22:00", end_time="24:00", days=[0])
+    assert is_block_active_at(block, dt(2026, 12, 7, 23, 59)) is True
+    assert is_block_active_at(block, dt(2026, 12, 8, 0, 0)) is False
+
+
+def test_overnight_block_across_weekdays() -> None:
+    # Monday night 22:00 -> Tuesday morning 06:00
+    block = TimeBlock(start_time="22:00", end_time="06:00", days=[0])
+    assert is_block_active_at(block, dt(2026, 12, 7, 21, 59)) is False
+    assert is_block_active_at(block, dt(2026, 12, 7, 22, 0)) is True
+    assert is_block_active_at(block, dt(2026, 12, 7, 23, 55)) is True
+    assert is_block_active_at(block, dt(2026, 12, 8, 0, 0)) is True
+    assert is_block_active_at(block, dt(2026, 12, 8, 5, 59)) is True
+    assert is_block_active_at(block, dt(2026, 12, 8, 6, 0)) is False
+    # Tuesday night 22:00 is not enabled (only Monday)
+    assert is_block_active_at(block, dt(2026, 12, 8, 22, 30)) is False
+
+
+def test_sunday_overnight_to_monday() -> None:
+    # Sunday (6) 23:00 -> Monday (0) 05:00
+    # 2026-12-06 is Sunday, 2026-12-07 is Monday
+    block = TimeBlock(start_time="23:00", end_time="05:00", days=[6])
+    assert is_block_active_at(block, dt(2026, 12, 6, 23, 15)) is True
+    assert is_block_active_at(block, dt(2026, 12, 7, 4, 30)) is True
+    assert is_block_active_at(block, dt(2026, 12, 7, 5, 0)) is False
+
+
+def test_disabled_block_or_schedule() -> None:
+    block = TimeBlock(start_time="08:00", end_time="12:00", days=[0], enabled=False)
+    schedule = Schedule(name="Test", entity_id="switch.bojler", enabled=True, blocks=[block])
+    assert find_active_block(schedule, dt(2026, 12, 7, 9, 0)) is None
+
+    block.enabled = True
+    schedule.enabled = False
+    assert find_active_block(schedule, dt(2026, 12, 7, 9, 0)) is None
+
+
+def test_scheduler_transitions_and_back_to_back(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Světlo obývák",
+                entity_id="light.obyvak",
+                blocks=[
+                    TimeBlock(
+                        id="blk1",
+                        start_time="08:00",
+                        end_time="10:00",
+                        days=[0],
+                        on_start=BlockAction(service="turn_on", data={"brightness_pct": 50}),
+                    ),
+                    TimeBlock(
+                        id="blk2",
+                        start_time="10:00",
+                        end_time="12:00",
+                        days=[0],
+                        on_start=BlockAction(service="turn_on", data={"brightness_pct": 100}),
+                    ),
+                ],
+            )
+        )
+
+        # Startup before block starts -> no action
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 7, 55), is_startup=True)
+        assert events == []
+        assert ha_client._demo_states["light.obyvak"]["state"] == "off"
+
+        # 08:00 -> blk1 starts
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 8, 0))
+        assert len(events) == 1
+        assert events[0].event == "block_start"
+        assert events[0].block_id == "blk1"
+        assert ha_client._demo_states["light.obyvak"]["state"] == "on"
+        assert ha_client._demo_states["light.obyvak"]["attributes"]["brightness_pct"] == 50
+
+        # 10:00 -> seamless switch to blk2 (no turn_off in between)
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 0))
+        assert len(events) == 1
+        assert events[0].event == "block_start"
+        assert events[0].block_id == "blk2"
+        assert ha_client._demo_states["light.obyvak"]["attributes"]["brightness_pct"] == 100
+
+        # 12:00 -> blk2 ends -> turn_off
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 12, 0))
+        assert len(events) == 1
+        assert events[0].event == "block_end"
+        assert ha_client._demo_states["light.obyvak"]["state"] == "off"
+
+    asyncio.run(run())
+
+
+def test_temperature_gate_hysteresis() -> None:
+    heat_rule = TemperatureRule(
+        sensor_entity_id="sensor.teplota_obyvak",
+        mode="below",
+        target_temp=21.0,
+        hysteresis=0.5,
+    )
+    assert evaluate_temperature_gate(heat_rule, False, None) is None
+    assert evaluate_temperature_gate(heat_rule, True, None) is None
+    assert evaluate_temperature_gate(heat_rule, False, 20.9) is True
+    assert evaluate_temperature_gate(heat_rule, False, 21.1) is False
+    # Deadband [21.0, 21.5): stays ON while heating up
+    assert evaluate_temperature_gate(heat_rule, True, 21.3) is True
+    assert evaluate_temperature_gate(heat_rule, True, 21.5) is False
+
+    cool_rule = TemperatureRule(
+        sensor_entity_id="sensor.teplota_obyvak",
+        mode="above",
+        target_temp=25.0,
+        hysteresis=0.5,
+    )
+    assert evaluate_temperature_gate(cool_rule, False, 25.1) is True
+    assert evaluate_temperature_gate(cool_rule, False, 24.9) is False
+    assert evaluate_temperature_gate(cool_rule, True, 24.6) is True
+    assert evaluate_temperature_gate(cool_rule, True, 24.5) is False
+
+
+def test_scheduler_time_and_temperature_flow(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Topení obývák",
+                entity_id="switch.bojler",
+                blocks=[
+                    TimeBlock(
+                        id="heat1",
+                        start_time="08:00",
+                        end_time="12:00",
+                        days=[0],
+                        temp_rule=TemperatureRule(
+                            sensor_entity_id="sensor.teplota_obyvak",
+                            mode="below",
+                            target_temp=21.0,
+                            hysteresis=0.5,
+                        ),
+                    )
+                ],
+            )
+        )
+
+        # Outside window even when cold -> stays OFF
+        ha_client.set_demo_temperature("sensor.teplota_obyvak", 18.0)
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 7, 50), is_startup=True)
+        assert events == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # Inside window and cold -> turns ON (temp_on)
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 8, 0))
+        assert len(events) == 1
+        assert events[0].event == "temp_on"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Inside hysteresis deadband (21.2 < 21.5) -> stays ON
+        ha_client.set_demo_temperature("sensor.teplota_obyvak", 21.2)
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 8, 15))
+        assert events == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Warmed up to 21.6 >= 21.5 -> turns OFF (temp_off)
+        ha_client.set_demo_temperature("sensor.teplota_obyvak", 21.6)
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 8, 30))
+        assert len(events) == 1
+        assert events[0].event == "temp_off"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # Time window ends while already OFF -> no duplicate turn_off
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 12, 0))
+        assert events == []
+
+    asyncio.run(run())
+
+
+def test_sunrise_sunset_resolution_and_overnight() -> None:
+    sun = (7 * 60 + 30, 16 * 60 + 30)  # 07:30 sunrise, 16:30 sunset
+    block = TimeBlock(
+        start_mode="sunset",
+        start_offset=-15,  # 16:15
+        end_mode="sunrise",
+        end_offset=30,  # 08:00 next day
+        days=[0],  # Monday
+    )
+    assert resolve_block_minutes(block, sun) == (16 * 60 + 15, 8 * 60)
+    assert is_block_active_at(block, dt(2026, 12, 7, 16, 14), sun_times=sun) is False
+    assert is_block_active_at(block, dt(2026, 12, 7, 16, 15), sun_times=sun) is True
+    assert is_block_active_at(block, dt(2026, 12, 8, 7, 59), sun_times=sun) is True
+    assert is_block_active_at(block, dt(2026, 12, 8, 8, 0), sun_times=sun) is False
+
+
+def test_condition_rule_evaluation() -> None:
+    eq_rule = ConditionRule(entity_id="binary_sensor.okno", operator="eq", value="off")
+    assert evaluate_condition_rule(eq_rule, "off") is True
+    assert evaluate_condition_rule(eq_rule, "on") is False
+    assert evaluate_condition_rule(eq_rule, "unavailable") is None
+
+    gt_rule = ConditionRule(entity_id="zone.home", operator="gt", value="0")
+    assert evaluate_condition_rule(gt_rule, "2") is True
+    assert evaluate_condition_rule(gt_rule, "0") is False
+
+
+def test_scheduler_condition_and_boost(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        created = storage.create_schedule(
+            ScheduleCreate(
+                name="Topení s oknem",
+                entity_id="switch.bojler",
+                blocks=[
+                    TimeBlock(
+                        id="cblk",
+                        start_time="08:00",
+                        end_time="12:00",
+                        days=[0],
+                        condition_rule=ConditionRule(
+                            entity_id="binary_sensor.okno_obyvak",
+                            operator="eq",
+                            value="off",
+                        ),
+                    )
+                ],
+            )
+        )
+
+        # Window closed ("off") -> turns ON at 09:00
+        ha_client._demo_states["binary_sensor.okno_obyvak"]["state"] = "off"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 9, 0))
+        assert len(events) == 1
+        assert events[0].event == "block_start"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Window opened ("on") -> turns OFF immediately
+        ha_client._demo_states["binary_sensor.okno_obyvak"]["state"] = "on"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 9, 5))
+        assert len(events) == 1
+        assert events[0].event == "block_end"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # Start Boost outside time window -> turns ON
+        boost_entry = await scheduler.start_boost(created.id, minutes=30)
+        assert boost_entry is not None
+        assert boost_entry.event == "boost_on"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Cancel Boost outside time window -> turns OFF
+        cancel_entry = await scheduler.cancel_boost(created.id)
+        assert cancel_entry is not None
+        assert cancel_entry.event == "boost_off"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+    asyncio.run(run())

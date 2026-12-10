@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TimeBlocks – Časové automatizace pro HA</title>
+  <link rel="stylesheet" href="static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">⏱</div>
+        <div>
+          <h1>TimeBlocks</h1>
+          <p class="subtitle">Jednoduché časové bločky „od kdy do kdy“ pro Home Assistant</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="status-pill" id="statusPill">
+          <span class="dot" id="statusDot"></span>
+          <span id="statusText">Načítám…</span>
+        </div>
+        <div class="clock-pill" id="clockPill">--:--</div>
+        <button class="btn btn-primary" id="newScheduleBtn">+ Nový plán</button>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="Hlavní navigace">
+      <button class="tab-btn active" data-tab="schedules">Časové plány</button>
+      <button class="tab-btn" data-tab="logs">Historie spouštění</button>
+    </nav>
+
+    <main>
+      <section id="tab-schedules" class="tab-panel active">
+        <div class="toolbar">
+          <div class="day-filter" id="dayFilter">
+            <span class="toolbar-label">Zobrazit den na ose:</span>
+            <button class="day-chip active" data-day="all">Vše</button>
+            <button class="day-chip" data-day="0">Po</button>
+            <button class="day-chip" data-day="1">Út</button>
+            <button class="day-chip" data-day="2">St</button>
+            <button class="day-chip" data-day="3">Čt</button>
+            <button class="day-chip" data-day="4">Pá</button>
+            <button class="day-chip" data-day="5">So</button>
+            <button class="day-chip" data-day="6">Ne</button>
+          </div>
+          <div class="hint-text">
+            Tip: Na ose <strong>táhni myší</strong> pro vytvoření bločku, nebo posouvej jeho okraje.
+          </div>
+        </div>
+
+        <div class="demo-temp-bar hidden" id="demoTempBar">
+          <span class="toolbar-label">🌡 Simulátor teplot (Demo):</span>
+          <select id="demoSensorSelect" aria-label="Demo teplotní senzor"></select>
+          <input type="number" id="demoTempInput" step="0.5" min="-40" max="100" aria-label="Teplota ve °C" />
+          <span class="toolbar-label">°C</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="demoTempMinusBtn">-1 °C</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="demoTempPlusBtn">+1 °C</button>
+          <button type="button" class="btn btn-primary btn-sm" id="demoTempApplyBtn">Nastavit</button>
+        </div>
+
+        <div id="schedulesList" class="schedules-list"></div>
+      </section>
+
+      <section id="tab-logs" class="tab-panel">
+        <div class="logs-header">
+          <h2>Historie vykonaných akcí</h2>
+          <button class="btn btn-secondary btn-sm" id="refreshLogsBtn">Obnovit</button>
+        </div>
+        <div id="logsList" class="logs-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Nový / Upravit plán -->
+  <div class="modal-backdrop hidden" id="scheduleModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="scheduleModalTitle">
+      <div class="modal-header">
+        <h2 id="scheduleModalTitle">Nový časový plán</h2>
+        <button class="icon-btn" data-close-modal="scheduleModal" aria-label="Zavřít">✕</button>
+      </div>
+      <form id="scheduleForm" class="modal-body">
+        <input type="hidden" id="scheduleIdInput" />
+
+        <div class="form-group">
+          <label for="scheduleNameInput">Název plánu</label>
+          <input type="text" id="scheduleNameInput" placeholder="např. Bojler – denní ohřev" required maxlength="100" />
+        </div>
+
+        <div class="form-group">
+          <label for="entitySearchInput">Vyber prvek (entitu) z Home Assistantu</label>
+          <input type="search" id="entitySearchInput" placeholder="Hledat podle názvu nebo entity_id…" />
+          <select id="entitySelect" required size="6" class="entity-select"></select>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="scheduleModal">Zrušit</button>
+          <button type="submit" class="btn btn-primary">Uložit plán</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Editor časového bločku -->
+  <div class="modal-backdrop hidden" id="blockModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="blockModalTitle">
+      <div class="modal-header">
+        <h2 id="blockModalTitle">Nastavení časového bločku</h2>
+        <button class="icon-btn" data-close-modal="blockModal" aria-label="Zavřít">✕</button>
+      </div>
+      <form id="blockForm" class="modal-body">
+        <input type="hidden" id="blockScheduleIdInput" />
+        <input type="hidden" id="blockIdInput" />
+
+        <div class="quick-presets">
+          <span>Rychlé časy:</span>
+          <button type="button" class="preset-btn" data-start="06:00" data-end="09:00">Ráno 06–09</button>
+          <button type="button" class="preset-btn" data-start="08:00" data-end="17:00">Den 08–17</button>
+          <button type="button" class="preset-btn" data-start="18:00" data-end="22:30">Večer 18–22:30</button>
+          <button type="button" class="preset-btn" data-start="22:00" data-end="06:00">Noc 22–06</button>
+        </div>
+
+        <div class="time-row">
+          <div class="form-group">
+            <label for="blockStartModeSelect">Od kdy (zapnout)</label>
+            <select id="blockStartModeSelect">
+              <option value="fixed">🕒 Pevný čas</option>
+              <option value="sunrise">🌅 Východ slunce</option>
+              <option value="sunset">🌇 Západ slunce</option>
+            </select>
+            <input type="time" id="blockStartInput" required />
+            <div class="offset-row hidden" id="blockStartOffsetWrap">
+              <label for="blockStartOffsetInput">Posun (min):</label>
+              <input type="number" id="blockStartOffsetInput" min="-240" max="240" step="5" value="0" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="blockEndModeSelect">Do kdy (vypnout)</label>
+            <select id="blockEndModeSelect">
+              <option value="fixed">🕒 Pevný čas</option>
+              <option value="sunrise">🌅 Východ slunce</option>
+              <option value="sunset">🌇 Západ slunce</option>
+            </select>
+            <input type="time" id="blockEndInput" required />
+            <div class="offset-row hidden" id="blockEndOffsetWrap">
+              <label for="blockEndOffsetInput">Posun (min):</label>
+              <input type="number" id="blockEndOffsetInput" min="-240" max="240" step="5" value="0" />
+            </div>
+          </div>
+        </div>
+        <p class="field-hint" id="overnightHint"></p>
+
+        <div class="form-group">
+          <label>Dny v týdnu</label>
+          <div class="day-presets">
+            <button type="button" class="preset-btn" data-days="0,1,2,3,4,5,6">Každý den</button>
+            <button type="button" class="preset-btn" data-days="0,1,2,3,4">Po–Pá</button>
+            <button type="button" class="preset-btn" data-days="5,6">Víkend</button>
+          </div>
+          <div class="weekday-picker" id="blockDaysPicker">
+            <label><input type="checkbox" value="0" checked /><span>Po</span></label>
+            <label><input type="checkbox" value="1" checked /><span>Út</span></label>
+            <label><input type="checkbox" value="2" checked /><span>St</span></label>
+            <label><input type="checkbox" value="3" checked /><span>Čt</span></label>
+            <label><input type="checkbox" value="4" checked /><span>Pá</span></label>
+            <label><input type="checkbox" value="5" checked /><span>So</span></label>
+            <label><input type="checkbox" value="6" checked /><span>Ne</span></label>
+          </div>
+        </div>
+
+        <div class="time-row">
+          <div class="form-group">
+            <label for="blockLabelInput">Popisek (volitelné)</label>
+            <input type="text" id="blockLabelInput" placeholder="např. Ranní provoz" maxlength="80" />
+          </div>
+          <div class="form-group">
+            <label for="blockColorInput">Barva bločku</label>
+            <div class="color-picker-row">
+              <input type="color" id="blockColorInput" value="#3b82f6" />
+              <button type="button" class="color-swatch" data-color="#3b82f6" style="background:#3b82f6"></button>
+              <button type="button" class="color-swatch" data-color="#10b981" style="background:#10b981"></button>
+              <button type="button" class="color-swatch" data-color="#f59e0b" style="background:#f59e0b"></button>
+              <button type="button" class="color-swatch" data-color="#8b5cf6" style="background:#8b5cf6"></button>
+              <button type="button" class="color-swatch" data-color="#ec4899" style="background:#ec4899"></button>
+            </div>
+          </div>
+        </div>
+
+        <label class="inline-check">
+          <input type="checkbox" id="blockEnabledInput" checked />
+          <span>Bloček je aktivní (vypnutý bloček zůstane na ose, ale nespouští se)</span>
+        </label>
+
+        <div class="form-group">
+          <label>Režim řízení</label>
+          <div class="mode-toggle" id="blockControlModeToggle">
+            <label>
+              <input type="radio" name="blockControlMode" value="time_only" checked />
+              <span>🕒 Pouze podle času</span>
+            </label>
+            <label>
+              <input type="radio" name="blockControlMode" value="time_and_temp" />
+              <span>🌡 Čas + teplota</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="temp-rule-box hidden" id="tempRuleSection">
+          <div class="form-group">
+            <label for="blockTempSensorSelect">Teplotní senzor / termostat</label>
+            <select id="blockTempSensorSelect"></select>
+          </div>
+          <div class="time-row">
+            <div class="form-group">
+              <label for="blockTempModeSelect">Kdy sepnout</label>
+              <select id="blockTempModeSelect">
+                <option value="below">Topení — když je teplota pod (&lt;)</option>
+                <option value="above">Chlazení / větrání — když je teplota nad (&gt;)</option>
+              </select>
+            </div>
+            <div class="time-row temp-numbers-row">
+              <div class="form-group">
+                <label for="blockTempTargetInput">Cílová (°C)</label>
+                <input type="number" id="blockTempTargetInput" step="0.5" min="-50" max="120" value="21.5" />
+              </div>
+              <div class="form-group">
+                <label for="blockTempHysteresisInput">Hystereze (°C)</label>
+                <input type="number" id="blockTempHysteresisInput" step="0.1" min="0" max="10" value="0.5" />
+              </div>
+            </div>
+          </div>
+          <p class="field-hint" id="tempRuleHint"></p>
+        </div>
+
+        <label class="inline-check">
+          <input type="checkbox" id="blockConditionEnabledInput" />
+          <span>🔗 Podmínka entity („Jen když…“ např. někdo doma, zavřené okno, nízký tarif)</span>
+        </label>
+
+        <div class="condition-rule-box hidden" id="conditionRuleSection">
+          <div class="form-group">
+            <label for="blockConditionEntitySelect">Entita podmínky</label>
+            <select id="blockConditionEntitySelect"></select>
+          </div>
+          <div class="time-row">
+            <div class="form-group">
+              <label for="blockConditionOpSelect">Podmínka</label>
+              <select id="blockConditionOpSelect">
+                <option value="eq">je rovno (=)</option>
+                <option value="neq">není rovno (≠)</option>
+                <option value="gt">je větší než (&gt;)</option>
+                <option value="lt">je menší než (&lt;)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="blockConditionValueInput">Hodnota</label>
+              <input type="text" id="blockConditionValueInput" placeholder="např. on, off, home, 0" />
+            </div>
+          </div>
+          <div class="day-presets" id="conditionValueChips">
+            <span>Rychlé hodnoty:</span>
+            <button type="button" class="preset-btn" data-cond-val="on">on</button>
+            <button type="button" class="preset-btn" data-cond-val="off">off</button>
+            <button type="button" class="preset-btn" data-cond-val="home">home</button>
+            <button type="button" class="preset-btn" data-cond-val="not_home">not_home</button>
+            <button type="button" class="preset-btn" data-cond-val="0">0</button>
+          </div>
+        </div>
+
+        <div class="friendly-params-box hidden" id="friendlyParamsSection">
+          <div class="form-group">
+            <label id="friendlyParamLabel" for="friendlyParamRange">Nastavení při zapnutí</label>
+            <div class="range-row">
+              <input type="checkbox" id="friendlyParamEnabledInput" title="Použít vlastní hodnotu" />
+              <input type="range" id="friendlyParamRange" min="0" max="100" step="5" value="80" />
+              <span class="range-val" id="friendlyParamValueText">80 %</span>
+            </div>
+          </div>
+        </div>
+
+        <details class="advanced-box">
+          <summary>Pokročilé akce při začátku / konci (volitelné)</summary>
+          <div class="advanced-grid">
+            <div class="form-group">
+              <label for="blockStartServiceInput">Služba na začátku (výchozí turn_on)</label>
+              <input type="text" id="blockStartServiceInput" placeholder="turn_on nebo např. set_temperature" />
+            </div>
+            <div class="form-group">
+              <label for="blockStartDataInput">Parametry začátku (JSON)</label>
+              <input type="text" id="blockStartDataInput" placeholder='např. {"brightness_pct": 80}' />
+            </div>
+            <div class="form-group">
+              <label for="blockEndServiceInput">Služba na konci (výchozí turn_off)</label>
+              <input type="text" id="blockEndServiceInput" placeholder="turn_off" />
+            </div>
+            <div class="form-group">
+              <label for="blockEndDataInput">Parametry konce (JSON)</label>
+              <input type="text" id="blockEndDataInput" placeholder="{}" />
+            </div>
+          </div>
+        </details>
+
+        <div class="modal-footer space-between">
+          <div class="footer-actions">
+            <button type="button" class="btn btn-danger hidden" id="deleteBlockBtn">Smazat bloček</button>
+            <button type="button" class="btn btn-secondary hidden" id="duplicateBlockBtn">Duplikovat</button>
+          </div>
+          <div class="footer-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal="blockModal">Zrušit</button>
+            <button type="submit" class="btn btn-primary">Uložit bloček</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: YAML Export -->
+  <div class="modal-backdrop hidden" id="yamlModal">
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="yamlModalTitle">
+      <div class="modal-header">
+        <h2 id="yamlModalTitle">Home Assistant YAML automatizace</h2>
+        <button class="icon-btn" data-close-modal="yamlModal" aria-label="Zavřít">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="field-hint">
+          Tento kód můžeš kdykoliv vložit přímo do Home Assistantu (Nastavení → Automatizace → Upravit v YAML), pokud bys chtěl plán spouštět i bez add-onu.
+        </p>
+        <pre class="yaml-code" id="yamlCodeBox"></pre>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="yamlModal">Zavřít</button>
+          <button type="button" class="btn btn-primary" id="copyYamlBtn">Zkopírovat YAML</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+
+
+def test_api_crud_and_actions(tmp_path) -> None:
+    app = create_app(data_dir=tmp_path, start_scheduler=False)
+    client = TestClient(app)
+
+    # Index page serves HTML
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "TimeBlocks" in resp.text
+
+    # Status endpoint
+    status = client.get("/api/status").json()
+    assert status["mode"] == "demo"
+    assert status["connected"] is True
+
+    # Entities endpoint
+    entities = client.get("/api/entities").json()["entities"]
+    assert any(e["entity_id"] == "switch.bojler" for e in entities)
+
+    # Create schedule
+    create_resp = client.post(
+        "/api/schedules",
+        json={
+            "name": "Test Bojler",
+            "entity_id": "switch.bojler",
+            "enabled": True,
+            "blocks": [
+                {
+                    "label": "Ráno",
+                    "start_time": "06:00",
+                    "end_time": "08:00",
+                    "days": [0, 1, 2, 3, 4],
+                    "color": "#f59e0b",
+                }
+            ],
+        },
+    )
+    assert create_resp.status_code == 201
+    schedule = create_resp.json()["schedule"]
+    schedule_id = schedule["id"]
+    assert len(schedule["blocks"]) == 1
+
+    # Invalid equal start/end rejected
+    bad_resp = client.post(
+        "/api/schedules",
+        json={
+            "name": "Invalid",
+            "entity_id": "switch.bojler",
+            "blocks": [{"start_time": "08:00", "end_time": "08:00", "days": [0]}],
+        },
+    )
+    assert bad_resp.status_code == 422
+
+    # Update schedule
+    upd = client.put(f"/api/schedules/{schedule_id}", json={"enabled": False})
+    assert upd.status_code == 200
+    assert upd.json()["schedule"]["enabled"] is False
+
+    # Manual test action
+    test_on = client.post(f"/api/schedules/{schedule_id}/test?action_type=on")
+    assert test_on.status_code == 200
+    assert test_on.json()["entry"]["success"] is True
+
+    # Logs populated
+    logs = client.get("/api/logs").json()["logs"]
+    assert len(logs) == 1
+    assert logs[0]["event"] == "manual_test"
+
+    # YAML export
+    yaml_resp = client.get(f"/api/schedules/{schedule_id}/yaml")
+    assert yaml_resp.status_code == 200
+    assert "switch.bojler" in yaml_resp.text
+
+    # Delete schedule
+    del_resp = client.delete(f"/api/schedules/{schedule_id}")
+    assert del_resp.status_code == 200
+    assert client.get("/api/schedules").json()["schedules"] == []
+
+
+def test_api_temperature_sensors_and_demo_control(tmp_path) -> None:
+    app = create_app(data_dir=tmp_path, start_scheduler=False)
+    client = TestClient(app)
+
+    sensors = client.get("/api/temp-sensors").json()["sensors"]
+    assert any(s["entity_id"] == "sensor.teplota_obyvak" for s in sensors)
+
+    # Create schedule with time+temp covering full 24h day so it is always in window
+    create_resp = client.post(
+        "/api/schedules",
+        json={
+            "name": "Chytré topení",
+            "entity_id": "switch.bojler",
+            "enabled": True,
+            "blocks": [
+                {
+                    "start_time": "00:00",
+                    "end_time": "24:00",
+                    "days": [0, 1, 2, 3, 4, 5, 6],
+                    "temp_rule": {
+                        "enabled": True,
+                        "sensor_entity_id": "sensor.teplota_obyvak",
+                        "mode": "below",
+                        "target_temp": 22.0,
+                        "hysteresis": 0.5,
+                    },
+                }
+            ],
+        },
+    )
+    assert create_resp.status_code == 201
+    assert create_resp.json()["schedule"]["output_active"] is False
+
+    # Lower demo temperature below 22.0 -> triggers immediate turn_on
+    demo_resp = client.post(
+        "/api/demo/temperature",
+        json={"entity_id": "sensor.teplota_obyvak", "temperature": 19.0},
+    )
+    assert demo_resp.status_code == 200
+    assert len(demo_resp.json()["events"]) == 1
+    assert demo_resp.json()["events"][0]["event"] == "temp_on"
+
+    schedules = client.get("/api/schedules").json()["schedules"]
+    assert schedules[0]["output_active"] is True
+
+
+def test_api_sun_conditions_and_boost(tmp_path) -> None:
+    app = create_app(data_dir=tmp_path, start_scheduler=False)
+    client = TestClient(app)
+
+    status = client.get("/api/status").json()
+    assert "sunrise" in status and "sunset" in status
+
+    cond_entities = client.get("/api/condition-entities").json()["entities"]
+    assert any(e["entity_id"] == "binary_sensor.okno_obyvak" for e in cond_entities)
+
+    created = client.post(
+        "/api/schedules",
+        json={
+            "name": "Venkovní světlo",
+            "entity_id": "light.venkovni_vstup",
+            "blocks": [
+                {
+                    "start_mode": "sunset",
+                    "start_offset": -15,
+                    "end_mode": "fixed",
+                    "end_time": "23:00",
+                    "days": [0, 1, 2, 3, 4, 5, 6],
+                    "condition_rule": {
+                        "enabled": True,
+                        "entity_id": "person.doma",
+                        "operator": "eq",
+                        "value": "home",
+                    },
+                }
+            ],
+        },
+    ).json()["schedule"]
+
+    boost_res = client.post(f"/api/schedules/{created['id']}/boost?minutes=45")
+    assert boost_res.status_code == 200
+    assert boost_res.json()["schedule"]["boost_active"] is True
+    assert boost_res.json()["entry"]["event"] == "boost_on"
+
+    cancel_res = client.delete(f"/api/schedules/{created['id']}/boost")
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["schedule"]["boost_active"] is False

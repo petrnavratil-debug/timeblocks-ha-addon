@@ -1,0 +1,531 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from .ha_client import HomeAssistantClient
+from .models import (
+    BlockAction,
+    ConditionRule,
+    ExecutionLogEntry,
+    Schedule,
+    ScheduleUpdate,
+    TemperatureRule,
+    TimeBlock,
+    parse_time_to_minutes,
+)
+from .storage import JsonStorage
+
+logger = logging.getLogger("timeblocks.scheduler")
+BOOST_MARKER = "__boost__"
+
+
+def resolve_block_minutes(
+    block: TimeBlock,
+    sun_times: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    """Resolve effective (start_minutes, end_minutes) considering sunrise/sunset + offset."""
+    sunrise_m, sunset_m = sun_times or (7 * 60 + 45, 16 * 60 + 5)
+
+    if block.start_mode == "sunrise":
+        start_m = max(0, min(1439, sunrise_m + block.start_offset))
+    elif block.start_mode == "sunset":
+        start_m = max(0, min(1439, sunset_m + block.start_offset))
+    else:
+        start_m = parse_time_to_minutes(block.start_time)
+
+    if block.end_mode == "sunrise":
+        end_m = max(0, min(1439, sunrise_m + block.end_offset))
+    elif block.end_mode == "sunset":
+        end_m = max(0, min(1439, sunset_m + block.end_offset))
+    else:
+        end_m = parse_time_to_minutes(block.end_time, allow_2400=True)
+
+    return start_m, end_m
+
+
+def is_block_active_at(
+    block: TimeBlock,
+    now: datetime,
+    sun_times: tuple[int, int] | None = None,
+) -> bool:
+    """Return True if the given TimeBlock covers `now` (supports overnight and sun-based ranges)."""
+    if not block.enabled:
+        return False
+
+    weekday = now.weekday()  # 0=Mon .. 6=Sun
+    prev_weekday = (weekday - 1) % 7
+    now_minutes = now.hour * 60 + now.minute
+
+    start_m, end_m = resolve_block_minutes(block, sun_times)
+    if start_m == end_m:
+        return False
+
+    if end_m > start_m:
+        return weekday in block.days and start_m <= now_minutes < end_m
+    in_today_part = weekday in block.days and now_minutes >= start_m
+    in_yesterday_tail = prev_weekday in block.days and now_minutes < end_m
+    return in_today_part or in_yesterday_tail
+
+
+def find_active_block(
+    schedule: Schedule,
+    now: datetime,
+    sun_times: tuple[int, int] | None = None,
+) -> TimeBlock | None:
+    """Return the first enabled TimeBlock in `schedule` that is active at `now`."""
+    if not schedule.enabled:
+        return None
+    for block in schedule.blocks:
+        if is_block_active_at(block, now, sun_times=sun_times):
+            return block
+    return None
+
+
+def evaluate_condition_rule(rule: ConditionRule, actual_state: str | None) -> bool | None:
+    """Evaluate an entity condition rule ('only when ...'). Returns None if unavailable."""
+    if actual_state is None or actual_state.lower() in ("unknown", "unavailable", ""):
+        return None
+    target = rule.value.strip()
+    if rule.operator == "eq":
+        return actual_state.strip().lower() == target.lower()
+    if rule.operator == "neq":
+        return actual_state.strip().lower() != target.lower()
+    try:
+        actual_num = float(actual_state)
+        target_num = float(target)
+    except ValueError:
+        return None
+    if rule.operator == "lt":
+        return actual_num < target_num
+    return actual_num > target_num
+
+
+def is_boost_active(schedule: Schedule, now_utc: datetime) -> bool:
+    if not schedule.boost_until:
+        return False
+    try:
+        until_dt = datetime.fromisoformat(schedule.boost_until.replace("Z", "+00:00"))
+        if until_dt.tzinfo is None:
+            until_dt = until_dt.replace(tzinfo=timezone.utc)
+        return now_utc < until_dt
+    except ValueError:
+        return False
+
+
+def evaluate_temperature_gate(
+    rule: TemperatureRule,
+    currently_on: bool,
+    current_temp: float | None,
+) -> bool | None:
+    """Return True (should be ON), False (should be OFF), or None (sensor unavailable)."""
+    if current_temp is None:
+        return None
+    if rule.mode == "below":
+        if currently_on:
+            return current_temp < (rule.target_temp + rule.hysteresis)
+        return current_temp < rule.target_temp
+    if currently_on:
+        return current_temp > (rule.target_temp - rule.hysteresis)
+    return current_temp > rule.target_temp
+
+
+def default_start_action(entity_id: str) -> BlockAction:
+    domain = entity_id.split(".", 1)[0] if "." in entity_id else "homeassistant"
+    if domain == "cover":
+        return BlockAction(service="open_cover")
+    return BlockAction(service="turn_on")
+
+
+def default_end_action(entity_id: str) -> BlockAction:
+    domain = entity_id.split(".", 1)[0] if "." in entity_id else "homeassistant"
+    if domain == "cover":
+        return BlockAction(service="close_cover")
+    return BlockAction(service="turn_off")
+
+
+class TimeBlockScheduler:
+    """Evaluates schedules periodically and fires HA actions on block transitions."""
+
+    def __init__(self, storage: JsonStorage, ha_client: HomeAssistantClient) -> None:
+        self.storage = storage
+        self.ha_client = ha_client
+        # Tracks last known active output block id (or None) per schedule_id
+        self._active_blocks: dict[str, str | None] = {}
+        # Tracks last time-window block id to detect block boundaries cleanly
+        self._window_blocks: dict[str, str | None] = {}
+        self._initialized = False
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._time_zone = "Europe/Prague"
+        self._sun_times: tuple[int, int] = (7 * 60 + 45, 16 * 60 + 5)
+
+    @property
+    def sun_times(self) -> tuple[int, int]:
+        return self._sun_times
+
+    @property
+    def time_zone(self) -> str:
+        return self._time_zone
+
+    def current_local_time(self) -> datetime:
+        try:
+            tz = ZoneInfo(self._time_zone)
+            return datetime.now(tz)
+        except Exception:
+            return datetime.now().astimezone()
+
+    async def start(self) -> None:
+        info = await self.ha_client.get_info()
+        self._time_zone = info.time_zone or "Europe/Prague"
+        options = self.storage.load_options()
+        now = self.current_local_time()
+
+        await self.evaluate_once(now=now, is_startup=True, reconcile=options.reconcile_on_startup)
+        self._initialized = True
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._run_loop(options.check_interval_seconds))
+        logger.info(
+            "Scheduler spuštěn (interval=%ss, tz=%s, reconcile=%s)",
+            options.check_interval_seconds,
+            self._time_zone,
+            options.reconcile_on_startup,
+        )
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    async def _run_loop(self, interval_seconds: int) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_seconds)
+            except asyncio.TimeoutError:
+                pass
+            if self._stop_event.is_set():
+                break
+            try:
+                await self.evaluate_once(now=self.current_local_time())
+            except Exception as exc:
+                logger.exception("Chyba v cyklu plánovače: %s", exc)
+
+    async def evaluate_once(
+        self,
+        now: datetime | None = None,
+        is_startup: bool = False,
+        reconcile: bool = False,
+    ) -> list[ExecutionLogEntry]:
+        """Evaluate all schedules for timestamp `now` and trigger any transitions."""
+        eval_time = now or self.current_local_time()
+        eval_utc = (
+            eval_time.astimezone(timezone.utc)
+            if eval_time.tzinfo is not None
+            else datetime.now(timezone.utc)
+        )
+        self._sun_times = await self.ha_client.get_sun_times(self._time_zone)
+        schedules = self.storage.list_schedules()
+        active_schedule_ids = {s.id for s in schedules}
+
+        # Clean deleted schedules from state tracking
+        for old_id in list(self._active_blocks.keys()):
+            if old_id not in active_schedule_ids:
+                del self._active_blocks[old_id]
+                self._window_blocks.pop(old_id, None)
+
+        events: list[ExecutionLogEntry] = []
+
+        for schedule in schedules:
+            # 1. Handle temporary Boost override
+            if is_boost_active(schedule, eval_utc):
+                prev_output_id = self._active_blocks.get(schedule.id)
+                if prev_output_id != BOOST_MARKER:
+                    self._active_blocks[schedule.id] = BOOST_MARKER
+                    if not (is_startup and not reconcile):
+                        entry = await self._execute_boost_action(schedule, active=True)
+                        events.append(entry)
+                continue
+
+            # Clear expired boost_until if present
+            boost_just_expired = False
+            if schedule.boost_until:
+                self.storage.update_schedule(schedule.id, ScheduleUpdate(boost_until=None))
+                boost_just_expired = self._active_blocks.get(schedule.id) == BOOST_MARKER
+
+            active_block = find_active_block(schedule, eval_time, sun_times=self._sun_times)
+            window_block_id = active_block.id if active_block else None
+            has_temp_rule = bool(
+                active_block and active_block.temp_rule and active_block.temp_rule.enabled
+            )
+            has_cond_rule = bool(
+                active_block and active_block.condition_rule and active_block.condition_rule.enabled
+            )
+
+            if schedule.id not in self._active_blocks:
+                self._window_blocks[schedule.id] = window_block_id
+                if is_startup and not reconcile:
+                    self._active_blocks[schedule.id] = (
+                        window_block_id
+                        if (active_block and not has_temp_rule and not has_cond_rule)
+                        else None
+                    )
+                    continue
+
+                if active_block is None:
+                    self._active_blocks[schedule.id] = None
+                    continue
+
+                if has_temp_rule or has_cond_rule:
+                    should_on, event_name, note = await self._evaluate_block_gates(
+                        active_block, currently_on=False
+                    )
+                    if should_on is True:
+                        self._active_blocks[schedule.id] = active_block.id
+                        entry = await self._execute_block_start(
+                            schedule,
+                            active_block,
+                            event="reconcile" if is_startup else event_name,
+                            extra_note=note,
+                        )
+                        events.append(entry)
+                    else:
+                        self._active_blocks[schedule.id] = None
+                    continue
+
+                self._active_blocks[schedule.id] = window_block_id
+                if reconcile or self._is_exact_minute_start(active_block, eval_time):
+                    entry = await self._execute_block_start(
+                        schedule,
+                        active_block,
+                        event="reconcile" if is_startup else "block_start",
+                    )
+                    events.append(entry)
+                continue
+
+            prev_output_id = self._active_blocks[schedule.id]
+            prev_window_id = self._window_blocks.get(schedule.id)
+            self._window_blocks[schedule.id] = window_block_id
+
+            if active_block is None:
+                if prev_output_id is not None:
+                    self._active_blocks[schedule.id] = None
+                    if boost_just_expired or prev_output_id == BOOST_MARKER:
+                        entry = await self._execute_boost_action(schedule, active=False)
+                    else:
+                        prev_block = next((b for b in schedule.blocks if b.id == prev_output_id), None)
+                        entry = await self._execute_block_end(schedule, prev_block, event="block_end")
+                    events.append(entry)
+                continue
+
+            if has_temp_rule or has_cond_rule:
+                currently_on_for_block = prev_output_id == active_block.id
+                should_on, event_name, note = await self._evaluate_block_gates(
+                    active_block, currently_on=currently_on_for_block
+                )
+                if should_on is None:
+                    continue
+                desired_output_id = active_block.id if should_on else None
+                if desired_output_id == prev_output_id:
+                    continue
+                self._active_blocks[schedule.id] = desired_output_id
+                if desired_output_id is not None:
+                    entry = await self._execute_block_start(
+                        schedule, active_block, event=event_name, extra_note=note
+                    )
+                    events.append(entry)
+                else:
+                    if boost_just_expired or prev_output_id == BOOST_MARKER:
+                        entry = await self._execute_boost_action(schedule, active=False)
+                    else:
+                        prev_block = next((b for b in schedule.blocks if b.id == prev_output_id), active_block)
+                        off_event = "temp_off" if has_temp_rule else "block_end"
+                        entry = await self._execute_block_end(
+                            schedule, prev_block, event=off_event, extra_note=note
+                        )
+                    events.append(entry)
+                continue
+
+            # Pure time-based block
+            if prev_output_id == window_block_id and prev_window_id == window_block_id:
+                continue
+
+            if prev_output_id != window_block_id:
+                self._active_blocks[schedule.id] = window_block_id
+                if prev_output_id != BOOST_MARKER:
+                    entry = await self._execute_block_start(schedule, active_block, event="block_start")
+                    events.append(entry)
+
+        return events
+
+    async def _evaluate_block_gates(
+        self,
+        block: TimeBlock,
+        currently_on: bool,
+    ) -> tuple[bool | None, str, str]:
+        """Evaluate ConditionRule and TemperatureRule. Returns (desired_on, event_name, note)."""
+        notes: list[str] = []
+
+        if block.condition_rule and block.condition_rule.enabled:
+            actual_state = await self.ha_client.get_entity_state(block.condition_rule.entity_id)
+            cond_ok = evaluate_condition_rule(block.condition_rule, actual_state)
+            if cond_ok is None:
+                return None, "block_start", ""
+            notes.append(f"podmínka {block.condition_rule.entity_id}={actual_state}")
+            if not cond_ok:
+                return False, "block_end", f" ({'; '.join(notes)})"
+
+        if block.temp_rule and block.temp_rule.enabled:
+            temp_val = await self.ha_client.get_entity_temperature(block.temp_rule.sensor_entity_id)
+            gate = evaluate_temperature_gate(block.temp_rule, currently_on, temp_val)
+            if gate is None:
+                return None, "temp_on", ""
+            notes.append(self._format_temp_note(block.temp_rule, temp_val).strip())
+            return gate, ("temp_on" if gate else "temp_off"), f" ({'; '.join(notes)})"
+
+        return True, "block_start", (f" ({'; '.join(notes)})" if notes else "")
+
+    @staticmethod
+    def _format_temp_note(rule: TemperatureRule, temp_val: float | None) -> str:
+        if temp_val is None:
+            return ""
+        op = "<" if rule.mode == "below" else ">"
+        return f"teplota {temp_val:.1f} °C, cíl {op} {rule.target_temp:.1f} °C"
+
+    def _is_exact_minute_start(self, block: TimeBlock, now: datetime) -> bool:
+        now_m = now.hour * 60 + now.minute
+        start_m, _ = resolve_block_minutes(block, self._sun_times)
+        return now_m == start_m
+
+    async def start_boost(self, schedule_id: str, minutes: int) -> ExecutionLogEntry | None:
+        schedule = self.storage.get_schedule(schedule_id)
+        if not schedule:
+            return None
+        until_iso = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+        updated = self.storage.update_schedule(schedule_id, ScheduleUpdate(boost_until=until_iso))
+        if not updated:
+            return None
+        self._active_blocks[schedule_id] = BOOST_MARKER
+        return await self._execute_boost_action(updated, active=True, minutes=minutes)
+
+    async def cancel_boost(self, schedule_id: str) -> ExecutionLogEntry | None:
+        schedule = self.storage.get_schedule(schedule_id)
+        if not schedule:
+            return None
+        self.storage.update_schedule(schedule_id, ScheduleUpdate(boost_until=None))
+        if self._active_blocks.get(schedule_id) == BOOST_MARKER:
+            self._active_blocks[schedule_id] = None
+            entry = await self._execute_boost_action(schedule, active=False)
+            await self.evaluate_once()
+            return entry
+        return None
+
+    async def _execute_boost_action(
+        self,
+        schedule: Schedule,
+        active: bool,
+        minutes: int | None = None,
+    ) -> ExecutionLogEntry:
+        action = default_start_action(schedule.entity_id) if active else default_end_action(schedule.entity_id)
+        success, msg = await self.ha_client.call_service(
+            schedule.entity_id, action.service, action.data
+        )
+        suffix = f" (Boost {minutes} min)" if active and minutes else " (Boost)" if active else " (Konec Boostu)"
+        entry = ExecutionLogEntry(
+            schedule_id=schedule.id,
+            schedule_name=schedule.name,
+            entity_id=schedule.entity_id,
+            event="boost_on" if active else "boost_off",
+            service=action.service,
+            success=success,
+            message=f"{msg}{suffix}",
+        )
+        self.storage.append_log(entry)
+        return entry
+
+    async def apply_current_state(self, schedule_id: str) -> ExecutionLogEntry | None:
+        """Immediately apply the expected state (start or end action) for a schedule."""
+        schedule = self.storage.get_schedule(schedule_id)
+        if not schedule:
+            return None
+        now = self.current_local_time()
+        self._sun_times = await self.ha_client.get_sun_times(self._time_zone)
+        active_block = find_active_block(schedule, now, sun_times=self._sun_times)
+        self._window_blocks[schedule.id] = active_block.id if active_block else None
+        if active_block:
+            should_on, _, note = await self._evaluate_block_gates(active_block, currently_on=False)
+            if should_on:
+                self._active_blocks[schedule.id] = active_block.id
+                return await self._execute_block_start(
+                    schedule, active_block, event="reconcile", extra_note=note
+                )
+            self._active_blocks[schedule.id] = None
+            return await self._execute_block_end(
+                schedule, active_block, event="reconcile", extra_note=note
+            )
+        self._active_blocks[schedule.id] = None
+        return await self._execute_block_end(schedule, None, event="reconcile")
+
+    async def _execute_block_start(
+        self,
+        schedule: Schedule,
+        block: TimeBlock,
+        event: str = "block_start",
+        extra_note: str = "",
+    ) -> ExecutionLogEntry:
+        action = block.on_start or default_start_action(schedule.entity_id)
+        success, msg = await self.ha_client.call_service(
+            schedule.entity_id, action.service, action.data
+        )
+        entry = ExecutionLogEntry(
+            schedule_id=schedule.id,
+            schedule_name=schedule.name,
+            entity_id=schedule.entity_id,
+            block_id=block.id,
+            event=event,  # type: ignore[arg-type]
+            service=action.service,
+            success=success,
+            message=f"{msg}{extra_note}",
+        )
+        self.storage.append_log(entry)
+        return entry
+
+    async def _execute_block_end(
+        self,
+        schedule: Schedule,
+        prev_block: TimeBlock | None,
+        event: str = "block_end",
+        extra_note: str = "",
+    ) -> ExecutionLogEntry:
+        action = (prev_block.on_end if prev_block and prev_block.on_end else None) or default_end_action(
+            schedule.entity_id
+        )
+        success, msg = await self.ha_client.call_service(
+            schedule.entity_id, action.service, action.data
+        )
+        entry = ExecutionLogEntry(
+            schedule_id=schedule.id,
+            schedule_name=schedule.name,
+            entity_id=schedule.entity_id,
+            block_id=prev_block.id if prev_block else None,
+            event=event,  # type: ignore[arg-type]
+            service=action.service,
+            success=success,
+            message=f"{msg}{extra_note}",
+        )
+        self.storage.append_log(entry)
+        return entry
+
+    def get_active_block_id(self, schedule: Schedule) -> str | None:
+        now = self.current_local_time()
+        active = find_active_block(schedule, now, sun_times=self._sun_times)
+        return active.id if active else None
+
+    def is_output_active(self, schedule_id: str) -> bool:
+        return bool(self._active_blocks.get(schedule_id))
