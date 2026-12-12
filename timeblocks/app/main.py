@@ -57,7 +57,7 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
             if start_scheduler:
                 await scheduler.stop()
 
-    app = FastAPI(title="TimeBlocks – HA Add-on", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="TimeBlocks – HA Add-on", version="0.1.1", lifespan=lifespan)
     app.state.storage = storage
     app.state.ha_client = ha_client
     app.state.scheduler = scheduler
@@ -72,7 +72,7 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
         now = scheduler.current_local_time()
         sunrise_m, sunset_m = await ha_client.get_sun_times(info.time_zone)
         return {
-            "version": "0.1.0",
+            "version": "0.1.1",
             "mode": info.mode,
             "connected": info.connected,
             "location_name": info.location_name,
@@ -128,14 +128,18 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
     @app.post("/api/schedules", status_code=201)
     async def create_schedule(payload: ScheduleCreate) -> dict[str, Any]:
         created = storage.create_schedule(payload)
-        return {"schedule": _enrich_schedule(scheduler, created)}
+        await scheduler.evaluate_once()
+        refreshed = storage.get_schedule(created.id) or created
+        return {"schedule": _enrich_schedule(scheduler, refreshed)}
 
     @app.put("/api/schedules/{schedule_id}")
     async def update_schedule(schedule_id: str, payload: ScheduleUpdate) -> dict[str, Any]:
         updated = storage.update_schedule(schedule_id, payload)
         if not updated:
             raise HTTPException(status_code=404, detail="Plán nenalezen")
-        return {"schedule": _enrich_schedule(scheduler, updated)}
+        await scheduler.evaluate_once()
+        refreshed = storage.get_schedule(schedule_id) or updated
+        return {"schedule": _enrich_schedule(scheduler, refreshed)}
 
     @app.delete("/api/schedules/{schedule_id}")
     async def delete_schedule(schedule_id: str) -> dict[str, bool]:

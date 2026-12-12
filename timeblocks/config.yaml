@@ -1,5 +1,5 @@
 name: "TimeBlocks – Časové bločky"
-version: "0.1.0"
+version: "0.1.1"
 slug: "timeblocks"
 description: "Jednoduché vizuální nastavování automatizací pomocí časových bločků (od kdy do kdy)."
 arch:

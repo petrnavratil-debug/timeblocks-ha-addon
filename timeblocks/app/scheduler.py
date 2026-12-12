@@ -300,7 +300,7 @@ class TimeBlockScheduler:
                     continue
 
                 self._active_blocks[schedule.id] = window_block_id
-                if reconcile or self._is_exact_minute_start(active_block, eval_time):
+                if not is_startup or reconcile or self._is_exact_minute_start(active_block, eval_time):
                     entry = await self._execute_block_start(
                         schedule,
                         active_block,

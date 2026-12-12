@@ -300,3 +300,33 @@ def test_scheduler_condition_and_boost(tmp_path) -> None:
         assert ha_client._demo_states["switch.bojler"]["state"] == "off"
 
     asyncio.run(run())
+
+
+def test_new_schedule_created_mid_window_turns_on_immediately(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Bojler teď",
+                entity_id="switch.bojler",
+                blocks=[
+                    TimeBlock(
+                        id="now1",
+                        start_time="09:00",
+                        end_time="11:00",
+                        days=[0],
+                    )
+                ],
+            )
+        )
+
+        # User creates block 09:00-11:00 at 09:44 (not startup) -> must turn ON immediately
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 9, 44), is_startup=False)
+        assert len(events) == 1
+        assert events[0].event == "block_start"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+    asyncio.run(run())

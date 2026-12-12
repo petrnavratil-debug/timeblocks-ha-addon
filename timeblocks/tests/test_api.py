@@ -114,19 +114,20 @@ def test_api_temperature_sensors_and_demo_control(tmp_path) -> None:
         },
     )
     assert create_resp.status_code == 201
-    assert create_resp.json()["schedule"]["output_active"] is False
+    # Demo sensor starts at 20.4°C (< 22.0°C), so creating an active block turns it ON immediately
+    assert create_resp.json()["schedule"]["output_active"] is True
 
-    # Lower demo temperature below 22.0 -> triggers immediate turn_on
+    # Raise demo temperature above 22.5°C -> triggers immediate turn_off
     demo_resp = client.post(
         "/api/demo/temperature",
-        json={"entity_id": "sensor.teplota_obyvak", "temperature": 19.0},
+        json={"entity_id": "sensor.teplota_obyvak", "temperature": 23.0},
     )
     assert demo_resp.status_code == 200
     assert len(demo_resp.json()["events"]) == 1
-    assert demo_resp.json()["events"][0]["event"] == "temp_on"
+    assert demo_resp.json()["events"][0]["event"] == "temp_off"
 
     schedules = client.get("/api/schedules").json()["schedules"]
-    assert schedules[0]["output_active"] is True
+    assert schedules[0]["output_active"] is False
 
 
 def test_api_sun_conditions_and_boost(tmp_path) -> None:
