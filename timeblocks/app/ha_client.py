@@ -42,7 +42,20 @@ class HomeAssistantClient:
     """Async client talking to HA Core API (Supervisor, external token, or local Demo mode)."""
 
     def __init__(self) -> None:
-        self.supervisor_token = os.environ.get("SUPERVISOR_TOKEN", "").strip()
+        token = (
+            os.environ.get("SUPERVISOR_TOKEN", "").strip()
+            or os.environ.get("HASSIO_TOKEN", "").strip()
+        )
+        if not token:
+            s6_token_path = "/run/s6/container_environment/SUPERVISOR_TOKEN"
+            if os.path.isfile(s6_token_path):
+                try:
+                    with open(s6_token_path, encoding="utf-8") as fh:
+                        token = fh.read().strip()
+                except OSError:
+                    token = ""
+
+        self.supervisor_token = token
         self.ha_url = os.environ.get("HA_URL", "").strip().rstrip("/")
         self.ha_token = os.environ.get("HA_TOKEN", "").strip()
 

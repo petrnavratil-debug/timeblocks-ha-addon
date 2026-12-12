@@ -14,4 +14,5 @@ RUN chmod a+x /run.sh
 
 EXPOSE 8099
 
+ENTRYPOINT []
 CMD [ "/run.sh" ]
