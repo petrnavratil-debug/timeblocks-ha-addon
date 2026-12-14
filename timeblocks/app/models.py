@@ -119,11 +119,63 @@ class TimeBlock(BaseModel):
         return end_m < start_m
 
 
+DATE_PATTERN = re.compile(r"^(\d{4}-)?(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+
+
+class ModeDateRange(BaseModel):
+    """Date range activating a mode automatically (one-time or recurring yearly)."""
+
+    enabled: bool = True
+    start_date: str = Field(..., description="YYYY-MM-DD or MM-DD")
+    end_date: str = Field(..., description="YYYY-MM-DD or MM-DD")
+    recurring_yearly: bool = False
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def validate_date_str(cls, value: str) -> str:
+        if not DATE_PATTERN.match(value):
+            raise ValueError("Date must be in YYYY-MM-DD or MM-DD format")
+        return value
+
+
+class OperationModeCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    icon: str = Field(default="🏷️", max_length=8)
+    color: str = Field(default="#03a9f4")
+    enabled: bool = False
+    date_range: ModeDateRange | None = None
+    ha_entity_id: str | None = Field(default=None, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
+    ha_entity_value: str = Field(default="on", min_length=1, max_length=60)
+
+
+class OperationModeUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    icon: str | None = Field(default=None, max_length=8)
+    color: str | None = None
+    enabled: bool | None = None
+    date_range: ModeDateRange | None = None
+    ha_entity_id: str | None = Field(default=None, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
+    ha_entity_value: str | None = Field(default=None, min_length=1, max_length=60)
+
+
+class OperationMode(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4())[:8])
+    name: str
+    icon: str = "🏷️"
+    color: str = "#03a9f4"
+    enabled: bool = False
+    date_range: ModeDateRange | None = None
+    ha_entity_id: str | None = None
+    ha_entity_value: str = "on"
+
+
 class ScheduleCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     entity_id: str = Field(..., min_length=3, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     enabled: bool = True
     blocks: list[TimeBlock] = Field(default_factory=list)
+    mode_ids: list[str] = Field(default_factory=list)
+    exclude_mode_ids: list[str] = Field(default_factory=list)
     conditions: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -132,6 +184,8 @@ class ScheduleUpdate(BaseModel):
     entity_id: str | None = Field(default=None, min_length=3, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     enabled: bool | None = None
     blocks: list[TimeBlock] | None = None
+    mode_ids: list[str] | None = None
+    exclude_mode_ids: list[str] | None = None
     conditions: dict[str, Any] | None = None
     boost_until: str | None = None
 
@@ -142,6 +196,8 @@ class Schedule(BaseModel):
     entity_id: str
     enabled: bool = True
     blocks: list[TimeBlock] = Field(default_factory=list)
+    mode_ids: list[str] = Field(default_factory=list)
+    exclude_mode_ids: list[str] = Field(default_factory=list)
     conditions: dict[str, Any] = Field(default_factory=dict)
     boost_until: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)

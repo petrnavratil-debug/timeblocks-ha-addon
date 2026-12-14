@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 
 from app.ha_client import HomeAssistantClient
 from app.models import (
     BlockAction,
     ConditionRule,
+    ModeDateRange,
+    OperationModeCreate,
+    OperationModeUpdate,
     Schedule,
     ScheduleCreate,
     TemperatureRule,
@@ -18,6 +21,8 @@ from app.scheduler import (
     evaluate_temperature_gate,
     find_active_block,
     is_block_active_at,
+    is_date_in_range,
+    is_schedule_allowed_by_modes,
     resolve_block_minutes,
 )
 from app.storage import JsonStorage
@@ -328,5 +333,91 @@ def test_new_schedule_created_mid_window_turns_on_immediately(tmp_path) -> None:
         assert len(events) == 1
         assert events[0].event == "block_start"
         assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+    asyncio.run(run())
+
+
+def test_mode_date_ranges_and_new_year_wrap() -> None:
+    xmas = ModeDateRange(
+        enabled=True,
+        start_date="2026-12-01",
+        end_date="2026-01-06",
+        recurring_yearly=True,
+    )
+    assert is_date_in_range(xmas, date(2026, 11, 30)) is False
+    assert is_date_in_range(xmas, date(2026, 12, 1)) is True
+    assert is_date_in_range(xmas, date(2026, 12, 24)) is True
+    assert is_date_in_range(xmas, date(2027, 1, 6)) is True
+    assert is_date_in_range(xmas, date(2027, 1, 7)) is False
+
+    vacation = ModeDateRange(
+        enabled=True,
+        start_date="2026-07-10",
+        end_date="2026-07-24",
+        recurring_yearly=False,
+    )
+    assert is_date_in_range(vacation, date(2026, 7, 9)) is False
+    assert is_date_in_range(vacation, date(2026, 7, 15)) is True
+    assert is_date_in_range(vacation, date(2027, 7, 15)) is False
+
+
+def test_scheduler_modes_switch_without_entity_conflict(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        # Ensure default modes exist (dovolena, vanoce, leto)
+        storage.list_modes()
+
+        # Two schedules for the same switch.bojler: normal (paused on dovolena) vs holiday (only on dovolena)
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Bojler běžný",
+                entity_id="switch.bojler",
+                exclude_mode_ids=["dovolena"],
+                blocks=[TimeBlock(id="norm1", start_time="08:00", end_time="12:00", days=[0])],
+            )
+        )
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Bojler dovolená",
+                entity_id="switch.bojler",
+                mode_ids=["dovolena"],
+                blocks=[TimeBlock(id="hol1", start_time="08:00", end_time="10:00", days=[0])],
+            )
+        )
+
+        # Normal day at 09:00 -> normal schedule runs
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 9, 0))
+        assert any(e.event == "block_start" and e.schedule_name == "Bojler běžný" for e in events)
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Enable Dovolená at 09:10 -> holiday schedule takes over without turning boiler OFF!
+        storage.update_mode("dovolena", OperationModeUpdate(enabled=True))
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 9, 10))
+        assert not any(e.event == "block_end" for e in events)
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # At 10:05 holiday block ended and normal is excluded -> turns OFF
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 5))
+        assert any(e.event == "block_end" for e in events)
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # Christmas schedule only active during Christmas date range
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Vánoční stromeček",
+                entity_id="light.venkovni_vstup",
+                mode_ids=["vanoce"],
+                blocks=[TimeBlock(id="xmas1", start_time="16:00", end_time="22:00", days=[0])],
+            )
+        )
+        # Dec 7 is in Christmas range (12-01..01-06) -> turns ON at 17:00
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 17, 0))
+        assert any(e.schedule_name == "Vánoční stromeček" and e.event == "block_start" for e in events)
+        # Jan 11 (Monday 2027) is outside Christmas range -> turns OFF
+        events = await scheduler.evaluate_once(now=dt(2027, 1, 11, 17, 0))
+        assert any(e.schedule_name == "Vánoční stromeček" and e.event == "block_end" for e in events)
 
     asyncio.run(run())

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from .ha_client import HomeAssistantClient
@@ -10,6 +10,8 @@ from .models import (
     BlockAction,
     ConditionRule,
     ExecutionLogEntry,
+    ModeDateRange,
+    OperationMode,
     Schedule,
     ScheduleUpdate,
     TemperatureRule,
@@ -20,6 +22,45 @@ from .storage import JsonStorage
 
 logger = logging.getLogger("timeblocks.scheduler")
 BOOST_MARKER = "__boost__"
+
+
+def _parse_date_parts(value: str, fallback_year: int) -> tuple[int, int, int]:
+    parts = value.split("-")
+    if len(parts) == 2:
+        return fallback_year, int(parts[0]), int(parts[1])
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
+def is_date_in_range(rule: ModeDateRange | None, today: date) -> bool:
+    """Return True if `today` falls within `rule` (supports yearly recurring & New Year wrap)."""
+    if rule is None or not rule.enabled:
+        return False
+    sy, sm, sd = _parse_date_parts(rule.start_date, today.year)
+    ey, em, ed = _parse_date_parts(rule.end_date, today.year)
+
+    if rule.recurring_yearly:
+        start_md = (sm, sd)
+        end_md = (em, ed)
+        today_md = (today.month, today.day)
+        if start_md <= end_md:
+            return start_md <= today_md <= end_md
+        return today_md >= start_md or today_md <= end_md
+
+    try:
+        start_d = date(sy, sm, sd)
+        end_d = date(ey, em, ed)
+    except ValueError:
+        return False
+    return start_d <= today <= end_d
+
+
+def is_schedule_allowed_by_modes(schedule: Schedule, active_mode_ids: set[str]) -> bool:
+    """Return True if `schedule` is allowed to run under currently active modes."""
+    if schedule.exclude_mode_ids and any(m in active_mode_ids for m in schedule.exclude_mode_ids):
+        return False
+    if schedule.mode_ids and not any(m in active_mode_ids for m in schedule.mode_ids):
+        return False
+    return True
 
 
 def resolve_block_minutes(
@@ -161,6 +202,30 @@ class TimeBlockScheduler:
         self._stop_event = asyncio.Event()
         self._time_zone = "Europe/Prague"
         self._sun_times: tuple[int, int] = (7 * 60 + 45, 16 * 60 + 5)
+        self._active_mode_reasons: dict[str, list[str]] = {}
+
+    @property
+    def active_mode_ids(self) -> set[str]:
+        return set(self._active_mode_reasons.keys())
+
+    async def refresh_active_modes(self, today: date | None = None) -> dict[str, list[str]]:
+        ref_date = today or self.current_local_time().date()
+        modes = self.storage.list_modes()
+        reasons_map: dict[str, list[str]] = {}
+        for mode in modes:
+            reasons: list[str] = []
+            if mode.enabled:
+                reasons.append("manual")
+            if is_date_in_range(mode.date_range, ref_date):
+                reasons.append("date")
+            if mode.ha_entity_id:
+                actual = await self.ha_client.get_entity_state(mode.ha_entity_id)
+                if actual is not None and actual.strip().lower() == mode.ha_entity_value.strip().lower():
+                    reasons.append("entity")
+            if reasons:
+                reasons_map[mode.id] = reasons
+        self._active_mode_reasons = reasons_map
+        return reasons_map
 
     @property
     def sun_times(self) -> tuple[int, int]:
@@ -231,8 +296,21 @@ class TimeBlockScheduler:
             else datetime.now(timezone.utc)
         )
         self._sun_times = await self.ha_client.get_sun_times(self._time_zone)
+        await self.refresh_active_modes(today=eval_time.date())
+        active_modes = self.active_mode_ids
         schedules = self.storage.list_schedules()
         active_schedule_ids = {s.id for s in schedules}
+
+        # Precompute entities claimed ON by another enabled & mode-allowed schedule
+        entities_claimed_on: set[str] = set()
+        for s in schedules:
+            if is_boost_active(s, eval_utc):
+                entities_claimed_on.add(s.entity_id)
+                continue
+            if is_schedule_allowed_by_modes(s, active_modes) and find_active_block(
+                s, eval_time, sun_times=self._sun_times
+            ):
+                entities_claimed_on.add(s.entity_id)
 
         # Clean deleted schedules from state tracking
         for old_id in list(self._active_blocks.keys()):
@@ -259,7 +337,12 @@ class TimeBlockScheduler:
                 self.storage.update_schedule(schedule.id, ScheduleUpdate(boost_until=None))
                 boost_just_expired = self._active_blocks.get(schedule.id) == BOOST_MARKER
 
-            active_block = find_active_block(schedule, eval_time, sun_times=self._sun_times)
+            mode_allowed = is_schedule_allowed_by_modes(schedule, active_modes)
+            active_block = (
+                find_active_block(schedule, eval_time, sun_times=self._sun_times)
+                if mode_allowed
+                else None
+            )
             window_block_id = active_block.id if active_block else None
             has_temp_rule = bool(
                 active_block and active_block.temp_rule and active_block.temp_rule.enabled
@@ -316,6 +399,8 @@ class TimeBlockScheduler:
             if active_block is None:
                 if prev_output_id is not None:
                     self._active_blocks[schedule.id] = None
+                    if schedule.entity_id in entities_claimed_on:
+                        continue
                     if boost_just_expired or prev_output_id == BOOST_MARKER:
                         entry = await self._execute_boost_action(schedule, active=False)
                     else:
@@ -523,9 +608,14 @@ class TimeBlockScheduler:
         return entry
 
     def get_active_block_id(self, schedule: Schedule) -> str | None:
+        if not is_schedule_allowed_by_modes(schedule, self.active_mode_ids):
+            return None
         now = self.current_local_time()
         active = find_active_block(schedule, now, sun_times=self._sun_times)
         return active.id if active else None
+
+    def is_schedule_mode_allowed(self, schedule: Schedule) -> bool:
+        return is_schedule_allowed_by_modes(schedule, self.active_mode_ids)
 
     def is_output_active(self, schedule_id: str) -> bool:
         return bool(self._active_blocks.get(schedule_id))

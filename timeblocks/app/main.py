@@ -11,7 +11,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .ha_client import HomeAssistantClient
-from .models import BlockAction, ExecutionLogEntry, ScheduleCreate, ScheduleUpdate
+from .models import (
+    BlockAction,
+    ExecutionLogEntry,
+    OperationModeCreate,
+    OperationModeUpdate,
+    ScheduleCreate,
+    ScheduleUpdate,
+)
 from .scheduler import TimeBlockScheduler, is_boost_active
 from .storage import JsonStorage
 from .yaml_export import schedule_to_ha_yaml
@@ -37,6 +44,7 @@ def _enrich_schedule(scheduler: TimeBlockScheduler, schedule) -> dict[str, Any]:
 
     item["active_block_id"] = scheduler.get_active_block_id(schedule)
     item["output_active"] = scheduler.is_output_active(schedule.id)
+    item["mode_allowed"] = scheduler.is_schedule_mode_allowed(schedule)
     item["boost_active"] = boost_active
     item["boost_remaining_minutes"] = boost_remaining
     return item
@@ -57,7 +65,7 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
             if start_scheduler:
                 await scheduler.stop()
 
-    app = FastAPI(title="TimeBlocks – HA Add-on", version="0.1.2", lifespan=lifespan)
+    app = FastAPI(title="TimeBlocks – HA Add-on", version="0.2.0", lifespan=lifespan)
     app.state.storage = storage
     app.state.ha_client = ha_client
     app.state.scheduler = scheduler
@@ -72,7 +80,7 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
         now = scheduler.current_local_time()
         sunrise_m, sunset_m = await ha_client.get_sun_times(info.time_zone)
         return {
-            "version": "0.1.2",
+            "version": "0.2.0",
             "mode": info.mode,
             "connected": info.connected,
             "location_name": info.location_name,
@@ -120,8 +128,51 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
         events = await scheduler.evaluate_once()
         return {"updated": True, "events": [e.model_dump() for e in events]}
 
+    @app.get("/api/modes")
+    async def list_modes() -> dict[str, Any]:
+        reasons_map = await scheduler.refresh_active_modes()
+        enriched = []
+        for m in storage.list_modes():
+            item = m.model_dump()
+            reasons = reasons_map.get(m.id, [])
+            item["active"] = bool(reasons)
+            item["active_reasons"] = reasons
+            enriched.append(item)
+        return {"modes": enriched}
+
+    @app.post("/api/modes", status_code=201)
+    async def create_mode(payload: OperationModeCreate) -> dict[str, Any]:
+        created = storage.create_mode(payload)
+        await scheduler.evaluate_once()
+        reasons_map = await scheduler.refresh_active_modes()
+        item = created.model_dump()
+        item["active"] = created.id in reasons_map
+        item["active_reasons"] = reasons_map.get(created.id, [])
+        return {"mode": item}
+
+    @app.put("/api/modes/{mode_id}")
+    async def update_mode(mode_id: str, payload: OperationModeUpdate) -> dict[str, Any]:
+        updated = storage.update_mode(mode_id, payload)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Režim nenalezen")
+        await scheduler.evaluate_once()
+        reasons_map = await scheduler.refresh_active_modes()
+        item = updated.model_dump()
+        item["active"] = updated.id in reasons_map
+        item["active_reasons"] = reasons_map.get(updated.id, [])
+        return {"mode": item}
+
+    @app.delete("/api/modes/{mode_id}")
+    async def delete_mode(mode_id: str) -> dict[str, bool]:
+        deleted = storage.delete_mode(mode_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Režim nenalezen")
+        await scheduler.evaluate_once()
+        return {"deleted": True}
+
     @app.get("/api/schedules")
     async def list_schedules() -> dict[str, Any]:
+        await scheduler.refresh_active_modes()
         schedules = storage.list_schedules()
         return {"schedules": [_enrich_schedule(scheduler, s) for s in schedules]}
 

@@ -171,3 +171,50 @@ def test_api_sun_conditions_and_boost(tmp_path) -> None:
     cancel_res = client.delete(f"/api/schedules/{created['id']}/boost")
     assert cancel_res.status_code == 200
     assert cancel_res.json()["schedule"]["boost_active"] is False
+
+
+def test_api_modes_crud_and_schedule_filtering(tmp_path) -> None:
+    app = create_app(data_dir=tmp_path, start_scheduler=False)
+    client = TestClient(app)
+
+    modes = client.get("/api/modes").json()["modes"]
+    assert any(m["id"] == "dovolena" for m in modes)
+    assert any(m["id"] == "vanoce" for m in modes)
+
+    # Create custom mode
+    new_mode = client.post(
+        "/api/modes",
+        json={
+            "name": "Hosté",
+            "icon": "🛋️",
+            "color": "#8b5cf6",
+            "enabled": False,
+        },
+    )
+    assert new_mode.status_code == 201
+    mode_id = new_mode.json()["mode"]["id"]
+
+    # Create schedule requiring this mode
+    sched = client.post(
+        "/api/schedules",
+        json={
+            "name": "Pokoj pro hosty",
+            "entity_id": "light.obyvak",
+            "mode_ids": [mode_id],
+            "blocks": [{"start_time": "00:00", "end_time": "24:00", "days": [0, 1, 2, 3, 4, 5, 6]}],
+        },
+    ).json()["schedule"]
+    assert sched["mode_allowed"] is False
+
+    # Enable mode -> schedule becomes allowed and active
+    upd = client.put(f"/api/modes/{mode_id}", json={"enabled": True})
+    assert upd.status_code == 200
+    assert upd.json()["mode"]["active"] is True
+
+    refreshed = client.get("/api/schedules").json()["schedules"][0]
+    assert refreshed["mode_allowed"] is True
+
+    # Delete mode cleans references
+    assert client.delete(f"/api/modes/{mode_id}").status_code == 200
+    after_del = client.get("/api/schedules").json()["schedules"][0]
+    assert after_del["mode_ids"] == []

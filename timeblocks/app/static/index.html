@@ -34,6 +34,14 @@
 
     <main>
       <section id="tab-schedules" class="tab-panel active">
+        <div class="modes-bar" id="modesBar">
+          <div class="modes-bar-left">
+            <span class="toolbar-label">Režimy domácnosti:</span>
+            <div class="modes-list" id="modesList"></div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="newModeBtn">+ Nový režim</button>
+        </div>
+
         <div class="toolbar">
           <div class="day-filter" id="dayFilter">
             <span class="toolbar-label">Zobrazit den na ose:</span>
@@ -46,8 +54,11 @@
             <button class="day-chip" data-day="5">So</button>
             <button class="day-chip" data-day="6">Ne</button>
           </div>
-          <div class="hint-text">
-            Tip: Na ose <strong>táhni myší</strong> pro vytvoření bločku, nebo posouvej jeho okraje.
+          <div class="toolbar-right">
+            <button type="button" class="btn btn-secondary btn-sm" id="zoomToggleBtn" title="Zvětší osu na 2× šířku pro snazší úpravu krátkých bločků">🔍 Zoom 2×</button>
+            <div class="hint-text">
+              Tip: Na ose <strong>táhni myší</strong> pro vytvoření bločku.
+            </div>
           </div>
         </div>
 
@@ -95,9 +106,96 @@
           <select id="entitySelect" required size="6" class="entity-select"></select>
         </div>
 
+        <div class="form-group">
+          <label>Povolit jen v režimech <span class="field-hint">(nic nezaškrtnuto = běží vždy)</span></label>
+          <div class="mode-picker-grid" id="scheduleIncludeModes"></div>
+        </div>
+
+        <div class="form-group">
+          <label>Pozastavit při režimech <span class="field-hint">(např. běžný bojler vypnout při Dovolené)</span></label>
+          <div class="mode-picker-grid" id="scheduleExcludeModes"></div>
+        </div>
+
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-close-modal="scheduleModal">Zrušit</button>
           <button type="submit" class="btn btn-primary">Uložit plán</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Editor režimu -->
+  <div class="modal-backdrop hidden" id="modeModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modeModalTitle">
+      <div class="modal-header">
+        <h2 id="modeModalTitle">Nastavení režimu</h2>
+        <button class="icon-btn" data-close-modal="modeModal" aria-label="Zavřít">✕</button>
+      </div>
+      <form id="modeForm" class="modal-body">
+        <input type="hidden" id="modeIdInput" />
+
+        <div class="time-row">
+          <div class="form-group">
+            <label for="modeNameInput">Název režimu</label>
+            <input type="text" id="modeNameInput" placeholder="např. Vánoce, Dovolená, Zima" required maxlength="60" />
+          </div>
+          <div class="time-row temp-numbers-row">
+            <div class="form-group">
+              <label for="modeIconInput">Ikona</label>
+              <input type="text" id="modeIconInput" value="🏷️" maxlength="8" />
+            </div>
+            <div class="form-group">
+              <label for="modeColorInput">Barva</label>
+              <input type="color" id="modeColorInput" value="#03a9f4" />
+            </div>
+          </div>
+        </div>
+
+        <label class="inline-check">
+          <input type="checkbox" id="modeEnabledInput" />
+          <span>Ručně zapnout tento režim ihned</span>
+        </label>
+
+        <div class="temp-rule-box">
+          <label class="inline-check">
+            <input type="checkbox" id="modeDateEnabledInput" />
+            <span>📅 Automaticky zapnout v období datumů</span>
+          </label>
+          <div id="modeDateFields" class="hidden">
+            <div class="time-row">
+              <div class="form-group">
+                <label for="modeDateStartInput">Od data</label>
+                <input type="date" id="modeDateStartInput" />
+              </div>
+              <div class="form-group">
+                <label for="modeDateEndInput">Do data</label>
+                <input type="date" id="modeDateEndInput" />
+              </div>
+            </div>
+            <label class="inline-check" style="margin-top:8px">
+              <input type="checkbox" id="modeDateRecurringInput" />
+              <span>Opakovat každý rok (řeší jen den a měsíc, např. Vánoce 1.12. – 6.1.)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="condition-rule-box">
+          <div class="form-group">
+            <label for="modeHaEntitySelect">Volitelně propojit s HA entitou (např. input_boolean.dovolena)</label>
+            <select id="modeHaEntitySelect"></select>
+          </div>
+          <div class="form-group">
+            <label for="modeHaValueInput">Aktivní když stav entity je roven</label>
+            <input type="text" id="modeHaValueInput" value="on" placeholder="on" />
+          </div>
+        </div>
+
+        <div class="modal-footer space-between">
+          <button type="button" class="btn btn-danger hidden" id="deleteModeBtn">Smazat režim</button>
+          <div class="footer-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal="modeModal">Zrušit</button>
+            <button type="submit" class="btn btn-primary">Uložit režim</button>
+          </div>
         </div>
       </form>
     </div>

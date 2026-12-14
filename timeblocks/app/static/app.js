@@ -10,9 +10,11 @@ const state = {
   entities: [],
   tempSensors: [],
   conditionEntities: [],
+  modes: [],
   schedules: [],
   logs: [],
   selectedDay: "all",
+  zoomed: false,
   dragState: null,
 };
 
@@ -163,20 +165,23 @@ function getVisualSegments(block) {
 
 async function loadAll() {
   try {
-    const [statusData, entitiesData, tempSensorsData, condEntitiesData, schedulesData] =
+    const [statusData, entitiesData, tempSensorsData, condEntitiesData, modesData, schedulesData] =
       await Promise.all([
         apiFetch("api/status"),
         apiFetch("api/entities"),
         apiFetch("api/temp-sensors"),
         apiFetch("api/condition-entities"),
+        apiFetch("api/modes"),
         apiFetch("api/schedules"),
       ]);
     state.status = statusData;
     state.entities = entitiesData.entities || [];
     state.tempSensors = tempSensorsData.sensors || [];
     state.conditionEntities = condEntitiesData.entities || [];
+    state.modes = modesData.modes || [];
     state.schedules = schedulesData.schedules || [];
     renderStatus();
+    renderModesBar();
     renderDemoTempBar();
     renderSchedules();
   } catch (err) {
@@ -254,6 +259,83 @@ function tempSensorMap() {
   return map;
 }
 
+function modeMap() {
+  const map = new Map();
+  for (const m of state.modes) map.set(m.id, m);
+  return map;
+}
+
+function formatShortDate(dateStr, recurring) {
+  if (!dateStr) return "";
+  const parts = dateStr.split("-");
+  if (parts.length === 2) return `${Number(parts[1])}.${Number(parts[0])}.`;
+  if (recurring) return `${Number(parts[2])}.${Number(parts[1])}.`;
+  return `${Number(parts[2])}.${Number(parts[1])}.${parts[0]}`;
+}
+
+function renderModesBar() {
+  const container = document.getElementById("modesList");
+  if (!container) return;
+  container.innerHTML = "";
+  for (const mode of state.modes) {
+    const group = document.createElement("div");
+    group.className = `mode-chip-group ${mode.active ? "active" : ""}`;
+    group.style.setProperty("--mode-color", mode.color || "#03a9f4");
+
+    const reasonLabels = (mode.active_reasons || []).map((r) =>
+      r === "manual" ? "ručně" : r === "date" ? "datum" : "HA"
+    );
+    let dateNote = "";
+    if (mode.date_range?.enabled) {
+      dateNote = `${formatShortDate(mode.date_range.start_date, mode.date_range.recurring_yearly)}–${formatShortDate(
+        mode.date_range.end_date,
+        mode.date_range.recurring_yearly
+      )}`;
+    }
+    const metaText = reasonLabels.length
+      ? `(${reasonLabels.join(" + ")})`
+      : dateNote
+      ? `(${dateNote})`
+      : "";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "mode-chip-toggle";
+    toggleBtn.title = mode.enabled
+      ? "Kliknutím vypneš ruční zapnutí režimu"
+      : "Kliknutím ručně zapneš režim";
+    toggleBtn.innerHTML = `
+      <span>${escapeHtml(mode.icon || "🏷️")} ${escapeHtml(mode.name)}</span>
+      ${metaText ? `<span class="mode-chip-meta">${escapeHtml(metaText)}</span>` : ""}
+    `;
+    toggleBtn.addEventListener("click", () => toggleModeManual(mode));
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "mode-chip-edit";
+    editBtn.title = "Nastavit režim a datumové období";
+    editBtn.textContent = "⚙";
+    editBtn.addEventListener("click", () => openModeModal(mode));
+
+    group.appendChild(toggleBtn);
+    group.appendChild(editBtn);
+    container.appendChild(group);
+  }
+}
+
+async function toggleModeManual(mode) {
+  try {
+    await apiFetch(`api/modes/${mode.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled: !mode.enabled }),
+    });
+    showToast(!mode.enabled ? `Režim „${mode.name}“ zapnut` : `Ruční zapnutí „${mode.name}“ vypnuto`);
+    await loadAll();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
 function renderSchedules() {
   const container = document.getElementById("schedulesList");
   container.innerHTML = "";
@@ -283,6 +365,7 @@ function renderSchedules() {
 
   const eMap = entityMap();
   const sMap = tempSensorMap();
+  const mMap = modeMap();
   const nowMinutes = state.status
     ? timeToMinutes(state.status.current_time.slice(0, 5))
     : new Date().getHours() * 60 + new Date().getMinutes();
@@ -292,13 +375,26 @@ function renderSchedules() {
     const entityState = entity ? entity.state : "neznámý";
     const inTimeWindow = Boolean(schedule.active_block_id);
     const isOutputActive = Boolean(schedule.output_active);
+    const modeAllowed = schedule.mode_allowed !== false;
     const activeBlock = schedule.blocks.find((b) => b.id === schedule.active_block_id);
     const isBoost = Boolean(schedule.boost_active);
     const waitingTemp =
       inTimeWindow && !isOutputActive && !isBoost && Boolean(activeBlock?.temp_rule?.enabled);
 
+    const incNames = (schedule.mode_ids || [])
+      .map((id) => mMap.get(id))
+      .filter(Boolean)
+      .map((m) => `${m.icon || ""} ${m.name}`.trim());
+    const excNames = (schedule.exclude_mode_ids || [])
+      .map((id) => mMap.get(id))
+      .filter(Boolean)
+      .map((m) => `${m.icon || ""} ${m.name}`.trim());
+    const modeSummaryParts = [];
+    if (incNames.length) modeSummaryParts.push(`Jen: ${incNames.join(", ")}`);
+    if (excNames.length) modeSummaryParts.push(`Pozastavit při: ${excNames.join(", ")}`);
+
     const card = document.createElement("article");
-    card.className = `schedule-card ${schedule.enabled ? "" : "disabled"}`;
+    card.className = `schedule-card ${schedule.enabled && modeAllowed ? "" : "disabled"}`;
 
     const header = document.createElement("div");
     header.className = "card-header";
@@ -308,12 +404,16 @@ function renderSchedules() {
           <h2 class="card-title">${escapeHtml(schedule.name)}</h2>
           ${isBoost ? `<span class="badge boost-badge">⚡ Boost (${schedule.boost_remaining_minutes || 1} min)</span>` : ""}
           ${isOutputActive && !isBoost ? '<span class="badge active-now">● Právě běží</span>' : ""}
+          ${!modeAllowed && !isBoost ? '<span class="badge paused-mode">⏸ Pozastaveno režimem</span>' : ""}
           ${waitingTemp ? '<span class="badge waiting-temp">🌡 V okně (teplota OK)</span>' : ""}
           <span class="badge ${entityState === "on" || entityState === "open" ? "entity-on" : ""}">
             Stav v HA: ${escapeHtml(entityState)}
           </span>
         </div>
-        <div class="card-meta">${escapeHtml(schedule.entity_id)}</div>
+        <div class="card-meta">
+          ${escapeHtml(schedule.entity_id)}
+          ${modeSummaryParts.length ? ` • ${escapeHtml(modeSummaryParts.join(" | "))}` : ""}
+        </div>
       </div>
       <div class="card-actions">
         <label class="switch" title="${schedule.enabled ? "Plán je aktivní" : "Plán je pozastaven"}">
@@ -368,16 +468,22 @@ function renderSchedules() {
     const timelineWrap = document.createElement("div");
     timelineWrap.className = "timeline-wrapper";
 
+    const timelineScroll = document.createElement("div");
+    timelineScroll.className = "timeline-scroll";
+    const timelineInner = document.createElement("div");
+    timelineInner.className = `timeline-inner ${state.zoomed ? "zoomed" : ""}`;
+
     const hoursRow = document.createElement("div");
     hoursRow.className = "timeline-hours";
-    for (let h = 0; h <= 24; h += 2) {
+    const hourStep = state.zoomed ? 1 : 2;
+    for (let h = 0; h <= 24; h += hourStep) {
       const lbl = document.createElement("span");
       lbl.className = "timeline-hour-label";
       lbl.style.left = `${(h / 24) * 100}%`;
       lbl.textContent = `${String(h).padStart(2, "0")}:00`;
       hoursRow.appendChild(lbl);
     }
-    timelineWrap.appendChild(hoursRow);
+    timelineInner.appendChild(hoursRow);
 
     const track = document.createElement("div");
     track.className = "timeline-track";
@@ -414,11 +520,13 @@ function renderSchedules() {
 
       for (const seg of segments) {
         const leftPct = (seg.startM / 1440) * 100;
-        const widthPct = ((seg.endM - seg.startM) / 1440) * 100;
+        const segDuration = seg.endM - seg.startM;
+        const widthPct = (segDuration / 1440) * 100;
+        const isShortBlock = state.zoomed ? segDuration < 30 : segDuration < 60;
         const blockEl = document.createElement("div");
-        blockEl.className = `time-block ${!block.enabled ? "inactive-block" : ""} ${
-          schedule.active_block_id === block.id ? "running-block" : ""
-        }`;
+        blockEl.className = `time-block ${isShortBlock ? "short-block" : ""} ${
+          !block.enabled ? "inactive-block" : ""
+        } ${schedule.active_block_id === block.id ? "running-block" : ""}`;
         blockEl.style.top = `${laneTop}px`;
         blockEl.style.height = `${LANE_HEIGHT}px`;
         blockEl.style.left = `${leftPct}%`;
@@ -457,7 +565,15 @@ function renderSchedules() {
 
         blockEl.addEventListener("pointerdown", (ev) => {
           if (ev.target.classList.contains("resize-handle")) return;
-          startMoveOrClickBlock(ev, schedule, block, track, blockEl, textSpan, isOvernight || isSunBased);
+          startMoveOrClickBlock(
+            ev,
+            schedule,
+            block,
+            track,
+            blockEl,
+            textSpan,
+            isOvernight || isSunBased || isShortBlock
+          );
         });
 
         track.appendChild(blockEl);
@@ -470,7 +586,9 @@ function renderSchedules() {
       startCreateDrag(ev, schedule, track, visibleBlocks.length);
     });
 
-    timelineWrap.appendChild(track);
+    timelineInner.appendChild(track);
+    timelineScroll.appendChild(timelineInner);
+    timelineWrap.appendChild(timelineScroll);
 
     // Summary pills below timeline
     const summary = document.createElement("div");
@@ -813,13 +931,89 @@ function populateEntitySelect(filterText = "", selectedId = "") {
   }
 }
 
+function renderScheduleModePickers(includeIds = [], excludeIds = []) {
+  const incBox = document.getElementById("scheduleIncludeModes");
+  const excBox = document.getElementById("scheduleExcludeModes");
+  const incSet = new Set(includeIds || []);
+  const excSet = new Set(excludeIds || []);
+
+  const build = (box, selectedSet) => {
+    box.innerHTML = "";
+    if (!state.modes.length) {
+      box.innerHTML = '<span class="field-hint">Zatím nejsou definované žádné režimy.</span>';
+      return;
+    }
+    for (const m of state.modes) {
+      const lbl = document.createElement("label");
+      lbl.innerHTML = `
+        <input type="checkbox" value="${escapeHtml(m.id)}" ${selectedSet.has(m.id) ? "checked" : ""} />
+        <span>${escapeHtml(m.icon || "🏷️")} ${escapeHtml(m.name)}</span>
+      `;
+      box.appendChild(lbl);
+    }
+  };
+  build(incBox, incSet);
+  build(excBox, excSet);
+}
+
 function openScheduleModal(schedule = null) {
   document.getElementById("scheduleIdInput").value = schedule ? schedule.id : "";
   document.getElementById("scheduleModalTitle").textContent = schedule ? "Upravit plán" : "Nový časový plán";
   document.getElementById("scheduleNameInput").value = schedule ? schedule.name : "";
   document.getElementById("entitySearchInput").value = "";
   populateEntitySelect("", schedule ? schedule.entity_id : "");
+  renderScheduleModePickers(schedule?.mode_ids || [], schedule?.exclude_mode_ids || []);
   document.getElementById("scheduleModal").classList.remove("hidden");
+}
+
+function populateModeHaEntitySelect(selectedId = "") {
+  const select = document.getElementById("modeHaEntitySelect");
+  select.innerHTML = '<option value="">— Nepropojovat s HA entitou —</option>';
+  for (const e of state.conditionEntities) {
+    const opt = document.createElement("option");
+    opt.value = e.entity_id;
+    opt.textContent = `${e.friendly_name} (${e.entity_id}) [${e.state}]`;
+    if (e.entity_id === selectedId) opt.selected = true;
+    select.appendChild(opt);
+  }
+}
+
+function updateModeDateUI() {
+  const checked = document.getElementById("modeDateEnabledInput").checked;
+  const fields = document.getElementById("modeDateFields");
+  if (checked) fields.classList.remove("hidden");
+  else fields.classList.add("hidden");
+}
+
+function openModeModal(mode = null) {
+  document.getElementById("modeIdInput").value = mode ? mode.id : "";
+  document.getElementById("modeModalTitle").textContent = mode ? `Upravit režim: ${mode.name}` : "Nový režim";
+  document.getElementById("modeNameInput").value = mode ? mode.name : "";
+  document.getElementById("modeIconInput").value = mode ? mode.icon || "🏷️" : "🏷️";
+  document.getElementById("modeColorInput").value = mode ? mode.color || "#03a9f4" : "#03a9f4";
+  document.getElementById("modeEnabledInput").checked = Boolean(mode?.enabled);
+
+  const hasDate = Boolean(mode?.date_range?.enabled);
+  document.getElementById("modeDateEnabledInput").checked = hasDate;
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const normalizeDateForInput = (d) => {
+    if (!d) return todayIso;
+    if (d.length === 5) return `${new Date().getFullYear()}-${d}`;
+    return d;
+  };
+  document.getElementById("modeDateStartInput").value = normalizeDateForInput(mode?.date_range?.start_date);
+  document.getElementById("modeDateEndInput").value = normalizeDateForInput(mode?.date_range?.end_date);
+  document.getElementById("modeDateRecurringInput").checked = Boolean(mode?.date_range?.recurring_yearly);
+  updateModeDateUI();
+
+  populateModeHaEntitySelect(mode?.ha_entity_id || "");
+  document.getElementById("modeHaValueInput").value = mode?.ha_entity_value || "on";
+
+  const delBtn = document.getElementById("deleteModeBtn");
+  if (mode) delBtn.classList.remove("hidden");
+  else delBtn.classList.add("hidden");
+
+  document.getElementById("modeModal").classList.remove("hidden");
 }
 
 /* Block Modal */
@@ -1135,7 +1329,16 @@ function initEventListeners() {
   });
 
   document.getElementById("newScheduleBtn").addEventListener("click", () => openScheduleModal());
+  document.getElementById("newModeBtn").addEventListener("click", () => openModeModal());
   document.getElementById("refreshLogsBtn").addEventListener("click", loadLogs);
+
+  document.getElementById("zoomToggleBtn").addEventListener("click", (ev) => {
+    state.zoomed = !state.zoomed;
+    ev.target.textContent = state.zoomed ? "🔍 Zoom 1×" : "🔍 Zoom 2×";
+    renderSchedules();
+  });
+
+  document.getElementById("modeDateEnabledInput").addEventListener("change", updateModeDateUI);
 
   document.getElementById("entitySearchInput").addEventListener("input", (ev) => {
     populateEntitySelect(ev.target.value, document.getElementById("entitySelect").value);
@@ -1156,21 +1359,98 @@ function initEventListeners() {
     const entity_id = document.getElementById("entitySelect").value;
     if (!name || !entity_id) return;
 
+    const mode_ids = Array.from(
+      document.querySelectorAll("#scheduleIncludeModes input:checked")
+    ).map((el) => el.value);
+    const exclude_mode_ids = Array.from(
+      document.querySelectorAll("#scheduleExcludeModes input:checked")
+    ).map((el) => el.value);
+
     try {
       if (id) {
         await apiFetch(`api/schedules/${id}`, {
           method: "PUT",
-          body: JSON.stringify({ name, entity_id }),
+          body: JSON.stringify({ name, entity_id, mode_ids, exclude_mode_ids }),
         });
         showToast("Plán upraven");
       } else {
         await apiFetch("api/schedules", {
           method: "POST",
-          body: JSON.stringify({ name, entity_id, enabled: true, blocks: [] }),
+          body: JSON.stringify({
+            name,
+            entity_id,
+            enabled: true,
+            blocks: [],
+            mode_ids,
+            exclude_mode_ids,
+          }),
         });
         showToast("Plán vytvořen — teď přidej časové bločky");
       }
       document.getElementById("scheduleModal").classList.add("hidden");
+      await loadAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Mode form submit
+  document.getElementById("modeForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const id = document.getElementById("modeIdInput").value;
+    const name = document.getElementById("modeNameInput").value.trim();
+    if (!name) return;
+
+    const dateEnabled = document.getElementById("modeDateEnabledInput").checked;
+    let date_range = null;
+    if (dateEnabled) {
+      const start_date = document.getElementById("modeDateStartInput").value;
+      const end_date = document.getElementById("modeDateEndInput").value;
+      if (!start_date || !end_date) {
+        showToast("Vyplň datum Od i Do", true);
+        return;
+      }
+      date_range = {
+        enabled: true,
+        start_date,
+        end_date,
+        recurring_yearly: document.getElementById("modeDateRecurringInput").checked,
+      };
+    }
+
+    const haEntity = document.getElementById("modeHaEntitySelect").value || null;
+    const payload = {
+      name,
+      icon: document.getElementById("modeIconInput").value.trim() || "🏷️",
+      color: document.getElementById("modeColorInput").value,
+      enabled: document.getElementById("modeEnabledInput").checked,
+      date_range,
+      ha_entity_id: haEntity,
+      ha_entity_value: document.getElementById("modeHaValueInput").value.trim() || "on",
+    };
+
+    try {
+      if (id) {
+        await apiFetch(`api/modes/${id}`, { method: "PUT", body: JSON.stringify(payload) });
+        showToast("Režim upraven");
+      } else {
+        await apiFetch("api/modes", { method: "POST", body: JSON.stringify(payload) });
+        showToast("Režim vytvořen");
+      }
+      document.getElementById("modeModal").classList.add("hidden");
+      await loadAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("deleteModeBtn").addEventListener("click", async () => {
+    const id = document.getElementById("modeIdInput").value;
+    if (!id || !confirm("Opravdu smazat tento režim?")) return;
+    try {
+      await apiFetch(`api/modes/${id}`, { method: "DELETE" });
+      document.getElementById("modeModal").classList.add("hidden");
+      showToast("Režim smazán");
       await loadAll();
     } catch (err) {
       showToast(err.message, true);
