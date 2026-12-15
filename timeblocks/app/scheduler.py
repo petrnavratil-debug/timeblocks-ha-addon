@@ -22,6 +22,30 @@ from .storage import JsonStorage
 
 logger = logging.getLogger("timeblocks.scheduler")
 BOOST_MARKER = "__boost__"
+ENFORCE_COOLDOWN_SECONDS = 60
+
+
+def is_entity_state_on(entity_id: str, actual_state: str | None) -> bool | None:
+    """Interpret HA entity state as True (on/open/active), False (off/closed), or None (unavailable)."""
+    if actual_state is None:
+        return None
+    norm = actual_state.strip().lower()
+    if norm in ("unknown", "unavailable", ""):
+        return None
+    domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
+    if domain == "cover":
+        if norm in ("open", "opening"):
+            return True
+        if norm in ("closed", "closing"):
+            return False
+        return None
+    if domain == "climate":
+        return norm != "off"
+    if norm == "on":
+        return True
+    if norm == "off":
+        return False
+    return None
 
 
 def _parse_date_parts(value: str, fallback_year: int) -> tuple[int, int, int]:
@@ -203,6 +227,7 @@ class TimeBlockScheduler:
         self._time_zone = "Europe/Prague"
         self._sun_times: tuple[int, int] = (7 * 60 + 45, 16 * 60 + 5)
         self._active_mode_reasons: dict[str, list[str]] = {}
+        self._last_enforce_at: dict[str, datetime] = {}
 
     @property
     def active_mode_ids(self) -> set[str]:
@@ -317,6 +342,7 @@ class TimeBlockScheduler:
             if old_id not in active_schedule_ids:
                 del self._active_blocks[old_id]
                 self._window_blocks.pop(old_id, None)
+                self._last_enforce_at.pop(old_id, None)
 
         events: list[ExecutionLogEntry] = []
 
@@ -439,15 +465,81 @@ class TimeBlockScheduler:
 
             # Pure time-based block
             if prev_output_id == window_block_id and prev_window_id == window_block_id:
-                continue
-
-            if prev_output_id != window_block_id:
+                pass
+            elif prev_output_id != window_block_id:
                 self._active_blocks[schedule.id] = window_block_id
                 if prev_output_id != BOOST_MARKER:
                     entry = await self._execute_block_start(schedule, active_block, event="block_start")
                     events.append(entry)
 
+        # 2. State enforcement pass (auto-recovery if HA state drifted from expected state)
+        if not is_startup or reconcile:
+            for schedule in schedules:
+                if not schedule.enabled or not schedule.enforce_state:
+                    continue
+                boost_now = is_boost_active(schedule, eval_utc)
+                mode_allowed = is_schedule_allowed_by_modes(schedule, active_modes)
+                if not mode_allowed and not boost_now:
+                    continue
+                enforce_entry = await self._check_and_enforce_state(
+                    schedule, eval_time, entities_claimed_on
+                )
+                if enforce_entry is not None:
+                    events.append(enforce_entry)
+
         return events
+
+    async def _check_and_enforce_state(
+        self,
+        schedule: Schedule,
+        eval_time: datetime,
+        entities_claimed_on: set[str],
+    ) -> ExecutionLogEntry | None:
+        last_at = self._last_enforce_at.get(schedule.id)
+        if last_at is not None and (eval_time - last_at).total_seconds() < ENFORCE_COOLDOWN_SECONDS:
+            return None
+
+        output_id = self._active_blocks.get(schedule.id)
+        expected_on = output_id is not None
+
+        if not expected_on and schedule.entity_id in entities_claimed_on:
+            return None
+
+        actual_raw = await self.ha_client.get_entity_state(schedule.entity_id)
+        actual_on = is_entity_state_on(schedule.entity_id, actual_raw)
+        if actual_on is None or actual_on == expected_on:
+            return None
+
+        self._last_enforce_at[schedule.id] = eval_time
+        note = f" (Auto-oprava: v HA bylo '{actual_raw}')"
+
+        if expected_on:
+            if output_id == BOOST_MARKER:
+                action = default_start_action(schedule.entity_id)
+                success, msg = await self.ha_client.call_service(
+                    schedule.entity_id, action.service, action.data
+                )
+                entry = ExecutionLogEntry(
+                    schedule_id=schedule.id,
+                    schedule_name=schedule.name,
+                    entity_id=schedule.entity_id,
+                    event="enforce_on",
+                    service=action.service,
+                    success=success,
+                    message=f"{msg}{note}",
+                )
+                self.storage.append_log(entry)
+                return entry
+            active_block = next((b for b in schedule.blocks if b.id == output_id), None)
+            if active_block is not None:
+                return await self._execute_block_start(
+                    schedule, active_block, event="enforce_on", extra_note=note
+                )
+            return None
+
+        return await self._execute_block_end(
+            schedule, None, event="enforce_off", extra_note=note
+        )
 
     async def _evaluate_block_gates(
         self,

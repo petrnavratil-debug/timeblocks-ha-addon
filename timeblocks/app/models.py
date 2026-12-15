@@ -173,6 +173,7 @@ class ScheduleCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     entity_id: str = Field(..., min_length=3, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     enabled: bool = True
+    enforce_state: bool = False
     blocks: list[TimeBlock] = Field(default_factory=list)
     mode_ids: list[str] = Field(default_factory=list)
     exclude_mode_ids: list[str] = Field(default_factory=list)
@@ -183,6 +184,7 @@ class ScheduleUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     entity_id: str | None = Field(default=None, min_length=3, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     enabled: bool | None = None
+    enforce_state: bool | None = None
     blocks: list[TimeBlock] | None = None
     mode_ids: list[str] | None = None
     exclude_mode_ids: list[str] | None = None
@@ -195,6 +197,7 @@ class Schedule(BaseModel):
     name: str
     entity_id: str
     enabled: bool = True
+    enforce_state: bool = False
     blocks: list[TimeBlock] = Field(default_factory=list)
     mode_ids: list[str] = Field(default_factory=list)
     exclude_mode_ids: list[str] = Field(default_factory=list)
@@ -217,6 +220,8 @@ class ExecutionLogEntry(BaseModel):
         "temp_off",
         "boost_on",
         "boost_off",
+        "enforce_on",
+        "enforce_off",
         "reconcile",
         "manual_test",
     ]

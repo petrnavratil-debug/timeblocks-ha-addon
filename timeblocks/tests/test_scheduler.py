@@ -421,3 +421,58 @@ def test_scheduler_modes_switch_without_entity_conflict(tmp_path) -> None:
         assert any(e.schedule_name == "Vánoční stromeček" and e.event == "block_end" for e in events)
 
     asyncio.run(run())
+
+
+def test_scheduler_enforce_state_auto_recovery_and_cooldown(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Bojler s hlídáním",
+                entity_id="switch.bojler",
+                enforce_state=True,
+                blocks=[TimeBlock(id="b1", start_time="08:00", end_time="12:00", days=[0])],
+            )
+        )
+
+        # Normal start at 08:00 -> ON
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 8, 0))
+        assert any(e.event == "block_start" for e in events)
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Device drops offline ("unavailable") -> should NOT spam
+        ha_client._demo_states["switch.bojler"]["state"] = "unavailable"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 8, 5))
+        assert events == []
+
+        # Device reconnects in "off" state -> enforce_on turns it back ON!
+        ha_client._demo_states["switch.bojler"]["state"] = "off"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 8, 6))
+        assert len(events) == 1
+        assert events[0].event == "enforce_on"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Immediately dropped to "off" again within 30s -> cooldown skips spam
+        ha_client._demo_states["switch.bojler"]["state"] = "off"
+        events = await scheduler.evaluate_once(now=datetime(2026, 12, 7, 8, 6, 30))
+        assert events == []
+
+        # After 60s cooldown -> enforces ON again
+        events = await scheduler.evaluate_once(now=datetime(2026, 12, 7, 8, 7, 5))
+        assert len(events) == 1
+        assert events[0].event == "enforce_on"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Outside window (13:00), if stuck ON -> enforce_off turns it OFF
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 12, 0))
+        assert any(e.event == "block_end" for e in events)
+        ha_client._demo_states["switch.bojler"]["state"] = "on"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 13, 0))
+        assert len(events) == 1
+        assert events[0].event == "enforce_off"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+    asyncio.run(run())

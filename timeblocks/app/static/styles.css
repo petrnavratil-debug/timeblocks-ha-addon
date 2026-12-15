@@ -1113,6 +1113,12 @@ select:focus {
   border-color: rgba(148, 163, 184, 0.4);
 }
 
+.badge.enforce-badge {
+  background: rgba(16, 185, 129, 0.12);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
 .advanced-box {
   background: #12181f;
   border: 1px solid var(--border);

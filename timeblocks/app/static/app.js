@@ -406,6 +406,7 @@ function renderSchedules() {
           ${isOutputActive && !isBoost ? '<span class="badge active-now">● Právě běží</span>' : ""}
           ${!modeAllowed && !isBoost ? '<span class="badge paused-mode">⏸ Pozastaveno režimem</span>' : ""}
           ${waitingTemp ? '<span class="badge waiting-temp">🌡 V okně (teplota OK)</span>' : ""}
+          ${schedule.enforce_state ? '<span class="badge enforce-badge" title="Automaticky opravuje stav při výpadku nebo nesouladu s HA">🛡️ Hlídání stavu</span>' : ""}
           <span class="badge ${entityState === "on" || entityState === "open" ? "entity-on" : ""}">
             Stav v HA: ${escapeHtml(entityState)}
           </span>
@@ -963,6 +964,7 @@ function openScheduleModal(schedule = null) {
   document.getElementById("entitySearchInput").value = "";
   populateEntitySelect("", schedule ? schedule.entity_id : "");
   renderScheduleModePickers(schedule?.mode_ids || [], schedule?.exclude_mode_ids || []);
+  document.getElementById("scheduleEnforceStateInput").checked = Boolean(schedule?.enforce_state);
   document.getElementById("scheduleModal").classList.remove("hidden");
 }
 
@@ -1365,12 +1367,13 @@ function initEventListeners() {
     const exclude_mode_ids = Array.from(
       document.querySelectorAll("#scheduleExcludeModes input:checked")
     ).map((el) => el.value);
+    const enforce_state = document.getElementById("scheduleEnforceStateInput").checked;
 
     try {
       if (id) {
         await apiFetch(`api/schedules/${id}`, {
           method: "PUT",
-          body: JSON.stringify({ name, entity_id, mode_ids, exclude_mode_ids }),
+          body: JSON.stringify({ name, entity_id, mode_ids, exclude_mode_ids, enforce_state }),
         });
         showToast("Plán upraven");
       } else {
@@ -1380,6 +1383,7 @@ function initEventListeners() {
             name,
             entity_id,
             enabled: true,
+            enforce_state,
             blocks: [],
             mode_ids,
             exclude_mode_ids,

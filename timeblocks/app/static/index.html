@@ -116,6 +116,16 @@
           <div class="mode-picker-grid" id="scheduleExcludeModes"></div>
         </div>
 
+        <div class="temp-rule-box">
+          <label class="inline-check">
+            <input type="checkbox" id="scheduleEnforceStateInput" />
+            <span>🛡️ Hlídat reálný stav v HA (Auto-oprava)</span>
+          </label>
+          <p class="field-hint">
+            Pokud má být zařízení zapnuté nebo vypnuté a v HA má jiný stav (např. po výpadku Wi-Fi, Zigbee nebo restartu zásuvky), TimeBlocks příkaz automaticky zopakuje.
+          </p>
+        </div>
+
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-close-modal="scheduleModal">Zrušit</button>
           <button type="submit" class="btn btn-primary">Uložit plán</button>

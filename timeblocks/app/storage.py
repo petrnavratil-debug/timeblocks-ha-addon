@@ -108,6 +108,7 @@ class JsonStorage:
                 name=payload.name,
                 entity_id=payload.entity_id,
                 enabled=payload.enabled,
+                enforce_state=payload.enforce_state,
                 blocks=payload.blocks,
                 mode_ids=payload.mode_ids,
                 exclude_mode_ids=payload.exclude_mode_ids,
