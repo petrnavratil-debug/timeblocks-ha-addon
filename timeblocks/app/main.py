@@ -65,14 +65,17 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
             if start_scheduler:
                 await scheduler.stop()
 
-    app = FastAPI(title="TimeBlocks – HA Add-on", version="0.2.1", lifespan=lifespan)
+    app = FastAPI(title="TimeBlocks – HA Add-on", version="0.2.2", lifespan=lifespan)
     app.state.storage = storage
     app.state.ha_client = ha_client
     app.state.scheduler = scheduler
 
     @app.get("/")
     async def serve_index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(
+            STATIC_DIR / "index.html",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
 
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
@@ -80,7 +83,7 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
         now = scheduler.current_local_time()
         sunrise_m, sunset_m = await ha_client.get_sun_times(info.time_zone)
         return {
-            "version": "0.2.1",
+            "version": "0.2.2",
             "mode": info.mode,
             "connected": info.connected,
             "location_name": info.location_name,

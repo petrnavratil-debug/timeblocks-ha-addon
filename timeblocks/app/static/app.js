@@ -219,6 +219,10 @@ function renderStatus() {
 
   const dayLabel = DAY_NAMES[state.status.current_weekday] || "";
   clock.textContent = `${dayLabel} ${state.status.current_time.slice(0, 5)} (${state.status.time_zone})`;
+  const verBadge = document.getElementById("versionBadge");
+  if (verBadge && state.status.version) {
+    verBadge.textContent = `v${state.status.version}`;
+  }
 }
 
 function renderDemoTempBar() {
@@ -422,6 +426,9 @@ function renderSchedules() {
           <span class="slider"></span>
         </label>
         <button class="btn btn-secondary btn-sm" data-action="add-block">+ Přidat bloček</button>
+        <button class="btn ${schedule.enforce_state ? "btn-primary" : "btn-secondary"} btn-sm" data-action="toggle-enforce" title="Automaticky zopakuje příkaz, pokud se reálný stav v HA rozchází s plánem">
+          🛡️ ${schedule.enforce_state ? "Hlídání ZAP" : "Hlídání VYP"}
+        </button>
         ${
           isBoost
             ? '<button class="btn btn-danger btn-sm" data-action="cancel-boost">Zrušit Boost</button>'
@@ -440,6 +447,9 @@ function renderSchedules() {
     });
     header.querySelector('[data-action="add-block"]').addEventListener("click", () => {
       openBlockModal(schedule.id, null);
+    });
+    header.querySelector('[data-action="toggle-enforce"]').addEventListener("click", () => {
+      toggleScheduleEnforce(schedule);
     });
     header.querySelector('[data-action="boost-60"]')?.addEventListener("click", () => {
       startBoost(schedule.id, 60);
@@ -786,6 +796,20 @@ async function toggleScheduleEnabled(schedule, enabled) {
       body: JSON.stringify({ enabled }),
     });
     showToast(enabled ? "Plán aktivován" : "Plán pozastaven");
+    await loadAll();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function toggleScheduleEnforce(schedule) {
+  const nextVal = !schedule.enforce_state;
+  try {
+    await apiFetch(`api/schedules/${schedule.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ enforce_state: nextVal }),
+    });
+    showToast(nextVal ? "🛡️ Hlídání stavu zapnuto" : "Hlídání stavu vypnuto");
     await loadAll();
   } catch (err) {
     showToast(err.message, true);
