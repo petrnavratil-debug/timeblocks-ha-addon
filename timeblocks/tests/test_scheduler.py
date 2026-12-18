@@ -572,3 +572,116 @@ def test_scheduler_solar_cloud_buffer_and_temp_cap(tmp_path) -> None:
         assert ha_client._demo_states["switch.bojler"]["state"] == "off"
 
     asyncio.run(run())
+
+
+def test_scheduler_zero_export_probe_with_weather(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Bojler bezpřetoková FVE",
+                entity_id="switch.bojler",
+                blocks=[
+                    TimeBlock(
+                        id="probe1",
+                        start_time="09:00",
+                        end_time="17:00",
+                        days=[0],
+                        solar_rule=SolarRule(
+                            battery_entity_id="sensor.fve_baterie",
+                            battery_on_pct=98,
+                            battery_off_pct=90,
+                            power_entity_id="sensor.fve_vykon",
+                            power_on_w=2000,
+                            power_off_w=800,
+                            probe_mode=True,
+                            probe_duration_seconds=60,
+                            probe_interval_minutes=20,
+                            weather_entity_id="weather.forecast_home",
+                            weather_allow_partlycloudy=True,
+                        ),
+                    )
+                ],
+            )
+        )
+
+        # Battery full (99%), inverter curtailed PV to 200W, but weather is RAINY -> do NOT probe!
+        ha_client._demo_states["sensor.fve_baterie"]["state"] = "99"
+        ha_client._demo_states["sensor.fve_vykon"]["state"] = "200"
+        ha_client._demo_states["weather.forecast_home"]["state"] = "rainy"
+        assert await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 0)) == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # Weather turns SUNNY -> starts 60s test probe!
+        ha_client._demo_states["weather.forecast_home"]["state"] = "sunny"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 5))
+        assert len(events) == 1
+        assert events[0].event == "solar_on"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # At +30s still probing -> stays ON
+        assert await scheduler.evaluate_once(now=datetime(2026, 12, 7, 10, 5, 30)) == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # At +65s PV stayed at 300W (cloudy in reality) -> probe FAILS -> turns OFF + 20m cooldown
+        ha_client._demo_states["sensor.fve_vykon"]["state"] = "300"
+        events = await scheduler.evaluate_once(now=datetime(2026, 12, 7, 10, 6, 5))
+        assert len(events) == 1
+        assert events[0].event == "solar_off"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # During 20m cooldown (10:15) -> does NOT probe again
+        assert await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 15)) == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # After 20m cooldown (10:27) -> probes again, this time MPPT ramps to 2600W -> stays ON!
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 27))
+        assert len(events) == 1
+        assert events[0].event == "solar_on"
+        ha_client._demo_states["sensor.fve_vykon"]["state"] = "2600"
+        assert await scheduler.evaluate_once(now=datetime(2026, 12, 7, 10, 28, 5)) == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+    asyncio.run(run())
+
+
+def test_solar_battery_only_mode(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Bojler jen baterie",
+                entity_id="switch.bojler",
+                blocks=[
+                    TimeBlock(
+                        id="bat1",
+                        start_time="09:00",
+                        end_time="17:00",
+                        days=[0],
+                        solar_rule=SolarRule(
+                            battery_entity_id="sensor.fve_baterie",
+                            battery_on_pct=98,
+                            battery_off_pct=90,
+                            power_entity_id=None,
+                            off_delay_minutes=0,
+                        ),
+                    )
+                ],
+            )
+        )
+
+        ha_client._demo_states["sensor.fve_baterie"]["state"] = "99"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 11, 0))
+        assert len(events) == 1 and events[0].event == "solar_on"
+
+        ha_client._demo_states["sensor.fve_baterie"]["state"] = "88"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 11, 10))
+        assert len(events) == 1 and events[0].event == "solar_off"
+
+    asyncio.run(run())

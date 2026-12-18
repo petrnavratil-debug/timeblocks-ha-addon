@@ -198,26 +198,46 @@ def evaluate_temperature_gate(
     return current_temp > rule.target_temp
 
 
+def is_weather_sunny_enough(
+    weather_state: str | None,
+    allow_partlycloudy: bool = True,
+) -> bool | None:
+    """Return True if HA weather state indicates sunshine suitable for FVE surplus."""
+    if weather_state is None:
+        return None
+    norm = weather_state.strip().lower()
+    if norm in ("unknown", "unavailable", ""):
+        return None
+    allowed = {"sunny", "exceptional", "clear"}
+    if allow_partlycloudy:
+        allowed.update({"partlycloudy", "windy"})
+    return norm in allowed
+
+
 def evaluate_solar_gate(
     rule: SolarRule,
     currently_on: bool,
     battery_pct: float | None,
     power_w: float | None,
 ) -> bool | None:
-    """Evaluate FVE surplus rule (battery % + PV/export W with hysteresis)."""
-    if power_w is None:
-        return None
+    """Evaluate FVE surplus rule (battery % and/or PV/export W with hysteresis)."""
     if rule.battery_entity_id and battery_pct is None:
         return None
+    if rule.power_entity_id and power_w is None:
+        return None
 
-    effective_power = -power_w if rule.invert_power else power_w
+    effective_power = (-power_w if rule.invert_power else power_w) if power_w is not None else 0.0
     if currently_on:
-        battery_ok = (rule.battery_entity_id is None) or (battery_pct is not None and battery_pct >= rule.battery_off_pct)
-        power_ok = effective_power >= rule.power_off_w
+        battery_ok = (rule.battery_entity_id is None) or (
+            battery_pct is not None and battery_pct >= rule.battery_off_pct
+        )
+        power_ok = (rule.power_entity_id is None) or (effective_power >= rule.power_off_w)
         return battery_ok and power_ok
 
-    battery_ok = (rule.battery_entity_id is None) or (battery_pct is not None and battery_pct >= rule.battery_on_pct)
-    power_ok = effective_power >= rule.power_on_w
+    battery_ok = (rule.battery_entity_id is None) or (
+        battery_pct is not None and battery_pct >= rule.battery_on_pct
+    )
+    power_ok = (rule.power_entity_id is None) or (effective_power >= rule.power_on_w)
     return battery_ok and power_ok
 
 
@@ -253,6 +273,8 @@ class TimeBlockScheduler:
         self._active_mode_reasons: dict[str, list[str]] = {}
         self._last_enforce_at: dict[str, datetime] = {}
         self._solar_low_since: dict[str, datetime] = {}
+        self._solar_probe_started: dict[str, datetime] = {}
+        self._solar_probe_cooldown_until: dict[str, datetime] = {}
 
     @property
     def active_mode_ids(self) -> set[str]:
@@ -369,6 +391,8 @@ class TimeBlockScheduler:
                 self._window_blocks.pop(old_id, None)
                 self._last_enforce_at.pop(old_id, None)
                 self._solar_low_since.pop(old_id, None)
+                self._solar_probe_started.pop(old_id, None)
+                self._solar_probe_cooldown_until.pop(old_id, None)
 
         events: list[ExecutionLogEntry] = []
 
@@ -452,6 +476,7 @@ class TimeBlockScheduler:
 
             if active_block is None:
                 self._solar_low_since.pop(schedule.id, None)
+                self._solar_probe_started.pop(schedule.id, None)
                 if prev_output_id is not None:
                     self._active_blocks[schedule.id] = None
                     if schedule.entity_id in entities_claimed_on:
@@ -610,16 +635,79 @@ class TimeBlockScheduler:
                 if rule.battery_entity_id
                 else None
             )
-            power_w = await self.ha_client.get_entity_numeric(
-                rule.power_entity_id, convert_kw_to_w=True
+            power_w = (
+                await self.ha_client.get_entity_numeric(rule.power_entity_id, convert_kw_to_w=True)
+                if rule.power_entity_id
+                else None
             )
+            weather_raw = (
+                await self.ha_client.get_entity_state(rule.weather_entity_id)
+                if rule.weather_entity_id
+                else None
+            )
+            weather_ok = (
+                is_weather_sunny_enough(weather_raw, rule.weather_allow_partlycloudy)
+                if rule.weather_entity_id
+                else True
+            )
+
             solar_gate = evaluate_solar_gate(rule, currently_on, batt_pct, power_w)
             if solar_gate is None:
                 return None, "solar_on", ""
 
-            eff_w = (-power_w if rule.invert_power else power_w) if power_w is not None else 0.0
-            batt_txt = f"baterie {batt_pct:.0f}%, " if batt_pct is not None else ""
-            notes.append(f"FVE {batt_txt}výkon {eff_w:.0f} W")
+            eff_w = (-power_w if rule.invert_power else power_w) if power_w is not None else None
+            parts: list[str] = []
+            if batt_pct is not None:
+                parts.append(f"baterie {batt_pct:.0f}%")
+            if eff_w is not None:
+                parts.append(f"výkon {eff_w:.0f} W")
+            if weather_raw:
+                parts.append(f"počasí {weather_raw}")
+            notes.append(f"FVE {', '.join(parts)}")
+
+            # Zero-export probe mode: when battery is full, briefly turn ON load to un-curtail MPPT
+            if rule.probe_mode and rule.power_entity_id:
+                probe_start = self._solar_probe_started.get(schedule_id)
+                if currently_on and probe_start is not None:
+                    elapsed_probe = (eval_time - probe_start).total_seconds()
+                    if elapsed_probe < rule.probe_duration_seconds:
+                        return True, "solar_on", f" ({'; '.join(notes)})"
+                    self._solar_probe_started.pop(schedule_id, None)
+                    if eff_w is not None and eff_w >= rule.power_on_w:
+                        self._solar_low_since.pop(schedule_id, None)
+                        return True, "solar_on", f" ({'; '.join(notes)})"
+                    self._solar_probe_cooldown_until[schedule_id] = eval_time + timedelta(
+                        minutes=rule.probe_interval_minutes
+                    )
+                    return (
+                        False,
+                        "solar_off",
+                        f" (FVE test: jen {eff_w or 0:.0f} W, další pokus za {rule.probe_interval_minutes} min)",
+                    )
+
+                if not currently_on:
+                    if weather_ok is False:
+                        return False, "solar_off", f" ({'; '.join(notes)})"
+                    if solar_gate:
+                        self._solar_low_since.pop(schedule_id, None)
+                        return True, "solar_on", f" ({'; '.join(notes)})"
+                    batt_ready = (rule.battery_entity_id is None) or (
+                        batt_pct is not None and batt_pct >= rule.battery_on_pct
+                    )
+                    if batt_ready:
+                        cooldown_until = self._solar_probe_cooldown_until.get(schedule_id)
+                        if cooldown_until is None or eval_time >= cooldown_until:
+                            self._solar_probe_started[schedule_id] = eval_time
+                            return (
+                                True,
+                                "solar_on",
+                                f" (FVE zkusmý puls {rule.probe_duration_seconds}s; {'; '.join(notes)})",
+                            )
+                    return False, "solar_off", f" ({'; '.join(notes)})"
+
+            # Standard solar check (or steady state after successful probe)
+            if not currently_on and weather_ok is False:
+                return False, "solar_off", f" ({'; '.join(notes)})"
 
             if solar_gate:
                 self._solar_low_since.pop(schedule_id, None)

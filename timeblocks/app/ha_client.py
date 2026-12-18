@@ -213,6 +213,14 @@ class HomeAssistantClient:
                     "device_class": "power",
                 },
             },
+            "weather.forecast_home": {
+                "entity_id": "weather.forecast_home",
+                "state": "sunny",
+                "attributes": {
+                    "friendly_name": "Počasí doma (Met.no)",
+                    "temperature": 18.5,
+                },
+            },
         }
 
     def _headers(self) -> dict[str, str]:
@@ -460,12 +468,22 @@ class HomeAssistantClient:
 
         battery_sensors: list[dict[str, Any]] = []
         power_sensors: list[dict[str, Any]] = []
+        weather_entities: list[dict[str, Any]] = []
 
         for item in raw_states:
             entity_id = item.get("entity_id", "")
+            attrs = item.get("attributes") or {}
+            if entity_id.startswith("weather."):
+                weather_entities.append(
+                    {
+                        "entity_id": entity_id,
+                        "friendly_name": attrs.get("friendly_name", entity_id),
+                        "state": str(item.get("state", "unknown")),
+                    }
+                )
+                continue
             if not entity_id.startswith("sensor."):
                 continue
-            attrs = item.get("attributes") or {}
             dev_class = str(attrs.get("device_class", "")).lower()
             unit = str(attrs.get("unit_of_measurement", "")).strip()
             raw_val = item.get("state")
@@ -487,7 +505,12 @@ class HomeAssistantClient:
 
         battery_sensors.sort(key=lambda e: e["friendly_name"].lower())
         power_sensors.sort(key=lambda e: e["friendly_name"].lower())
-        return {"battery_sensors": battery_sensors, "power_sensors": power_sensors}
+        weather_entities.sort(key=lambda e: e["friendly_name"].lower())
+        return {
+            "battery_sensors": battery_sensors,
+            "power_sensors": power_sensors,
+            "weather_entities": weather_entities,
+        }
 
     async def get_sun_times(self, time_zone: str = "Europe/Prague") -> tuple[int, int]:
         """Return (sunrise_minutes, sunset_minutes) in local time."""

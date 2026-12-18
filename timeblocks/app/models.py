@@ -56,17 +56,28 @@ class ConditionRule(BaseModel):
 
 
 class SolarRule(BaseModel):
-    """Optional PV/solar surplus rule (battery SoC + PV power/grid export + cloud buffer)."""
+    """Optional PV/solar surplus rule (battery SoC + PV power/export + zero-export probe + weather)."""
 
     enabled: bool = True
     battery_entity_id: str | None = Field(default=None, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     battery_on_pct: float = Field(default=95.0, ge=0.0, le=100.0)
     battery_off_pct: float = Field(default=85.0, ge=0.0, le=100.0)
-    power_entity_id: str = Field(..., min_length=3, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
+    power_entity_id: str | None = Field(default=None, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     power_on_w: float = Field(default=2000.0, ge=0.0, le=100000.0)
     power_off_w: float = Field(default=800.0, ge=0.0, le=100000.0)
     invert_power: bool = False
     off_delay_minutes: int = Field(default=3, ge=0, le=60)
+    probe_mode: bool = False
+    probe_duration_seconds: int = Field(default=60, ge=15, le=300)
+    probe_interval_minutes: int = Field(default=20, ge=5, le=180)
+    weather_entity_id: str | None = Field(default=None, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
+    weather_allow_partlycloudy: bool = True
+
+    @model_validator(mode="after")
+    def validate_solar_sources(self) -> SolarRule:
+        if not self.battery_entity_id and not self.power_entity_id:
+            raise ValueError("SolarRule requires at least battery_entity_id or power_entity_id")
+        return self
 
 
 class TimeBlock(BaseModel):
