@@ -9,6 +9,8 @@ const state = {
   status: null,
   entities: [],
   tempSensors: [],
+  solarBatterySensors: [],
+  solarPowerSensors: [],
   conditionEntities: [],
   modes: [],
   schedules: [],
@@ -165,18 +167,28 @@ function getVisualSegments(block) {
 
 async function loadAll() {
   try {
-    const [statusData, entitiesData, tempSensorsData, condEntitiesData, modesData, schedulesData] =
-      await Promise.all([
-        apiFetch("api/status"),
-        apiFetch("api/entities"),
-        apiFetch("api/temp-sensors"),
-        apiFetch("api/condition-entities"),
-        apiFetch("api/modes"),
-        apiFetch("api/schedules"),
-      ]);
+    const [
+      statusData,
+      entitiesData,
+      tempSensorsData,
+      solarSensorsData,
+      condEntitiesData,
+      modesData,
+      schedulesData,
+    ] = await Promise.all([
+      apiFetch("api/status"),
+      apiFetch("api/entities"),
+      apiFetch("api/temp-sensors"),
+      apiFetch("api/solar-sensors"),
+      apiFetch("api/condition-entities"),
+      apiFetch("api/modes"),
+      apiFetch("api/schedules"),
+    ]);
     state.status = statusData;
     state.entities = entitiesData.entities || [];
     state.tempSensors = tempSensorsData.sensors || [];
+    state.solarBatterySensors = solarSensorsData.battery_sensors || [];
+    state.solarPowerSensors = solarSensorsData.power_sensors || [];
     state.conditionEntities = condEntitiesData.entities || [];
     state.modes = modesData.modes || [];
     state.schedules = schedulesData.schedules || [];
@@ -255,6 +267,16 @@ function formatTempBadge(block) {
   if (!block.temp_rule || !block.temp_rule.enabled) return "";
   const op = block.temp_rule.mode === "below" ? "<" : ">";
   return `🌡 ${op}${block.temp_rule.target_temp}°C`;
+}
+
+function formatSolarBadge(block) {
+  if (!block.solar_rule || !block.solar_rule.enabled) return "";
+  const parts = [];
+  if (block.solar_rule.battery_entity_id) {
+    parts.push(`🔋≥${block.solar_rule.battery_on_pct}%`);
+  }
+  parts.push(`☀️≥${block.solar_rule.power_on_w}W`);
+  return parts.join(" ");
 }
 
 function tempSensorMap() {
@@ -384,6 +406,8 @@ function renderSchedules() {
     const isBoost = Boolean(schedule.boost_active);
     const waitingTemp =
       inTimeWindow && !isOutputActive && !isBoost && Boolean(activeBlock?.temp_rule?.enabled);
+    const waitingSolar =
+      inTimeWindow && !isOutputActive && !isBoost && Boolean(activeBlock?.solar_rule?.enabled);
 
     const incNames = (schedule.mode_ids || [])
       .map((id) => mMap.get(id))
@@ -409,7 +433,8 @@ function renderSchedules() {
           ${isBoost ? `<span class="badge boost-badge">⚡ Boost (${schedule.boost_remaining_minutes || 1} min)</span>` : ""}
           ${isOutputActive && !isBoost ? '<span class="badge active-now">● Právě běží</span>' : ""}
           ${!modeAllowed && !isBoost ? '<span class="badge paused-mode">⏸ Pozastaveno režimem</span>' : ""}
-          ${waitingTemp ? '<span class="badge waiting-temp">🌡 V okně (teplota OK)</span>' : ""}
+          ${waitingSolar ? '<span class="badge waiting-temp">☀️ Čeká na FVE přebytek</span>' : ""}
+          ${waitingTemp && !waitingSolar ? '<span class="badge waiting-temp">🌡 V okně (teplota OK)</span>' : ""}
           ${schedule.enforce_state ? '<span class="badge enforce-badge" title="Automaticky opravuje stav při výpadku nebo nesouladu s HA">🛡️ Hlídání stavu</span>' : ""}
           <span class="badge ${entityState === "on" || entityState === "open" ? "entity-on" : ""}">
             Stav v HA: ${escapeHtml(entityState)}
@@ -544,17 +569,20 @@ function renderSchedules() {
         blockEl.style.width = `${Math.max(widthPct, 1.2)}%`;
         blockEl.style.backgroundColor = block.color || "#3b82f6";
         const tempBadge = formatTempBadge(block);
+        const solarBadge = formatSolarBadge(block);
         const condBadge = block.condition_rule?.enabled ? "🔗" : "";
         const timeRangeLabel = formatBlockTimeRange(block);
         blockEl.title = `${timeRangeLabel} (${formatDaysShort(block.days)})${
-          tempBadge ? " • " + tempBadge : ""
-        }${condBadge ? " • podmínka" : ""}${block.label ? " • " + block.label : ""}`;
+          solarBadge ? " • " + solarBadge : ""
+        }${tempBadge ? " • " + tempBadge : ""}${condBadge ? " • podmínka" : ""}${
+          block.label ? " • " + block.label : ""
+        }`;
 
         const textSpan = document.createElement("span");
         textSpan.className = "block-text";
         const iconPrefix = isOvernight ? "🌙 " : "";
         const timePart = `${iconPrefix}${minutesToTime(startM)}–${minutesToTime(endM, true)}`;
-        const extras = [tempBadge, condBadge, block.label].filter(Boolean).join(" · ");
+        const extras = [solarBadge, tempBadge, condBadge, block.label].filter(Boolean).join(" · ");
         textSpan.textContent = extras && widthPct > 12 ? `${timePart} · ${extras}` : timePart;
         blockEl.appendChild(textSpan);
 
@@ -612,6 +640,7 @@ function renderSchedules() {
         pill.type = "button";
         pill.className = `block-pill ${!block.enabled ? "inactive-block" : ""}`;
         const tempBadge = formatTempBadge(block);
+        const solarBadge = formatSolarBadge(block);
         const condBadge = block.condition_rule?.enabled
           ? `🔗 ${block.condition_rule.entity_id}`
           : "";
@@ -622,6 +651,7 @@ function renderSchedules() {
           <span class="block-color-dot" style="background:${escapeHtml(block.color || "#3b82f6")}"></span>
           <strong>${escapeHtml(formatBlockTimeRange(block))}</strong>
           ${!block.enabled ? '<span class="block-days">(vypnuto)</span>' : ""}
+          ${solarBadge ? `<span class="pill-solar-badge">${escapeHtml(solarBadge)}</span>` : ""}
           ${tempBadge ? `<span class="pill-temp-badge">${escapeHtml(tempBadge + liveTemp)}</span>` : ""}
           ${condBadge ? `<span class="block-days">${escapeHtml(condBadge)}</span>` : ""}
           ${block.label ? `<span>${escapeHtml(block.label)}</span>` : ""}
@@ -1185,13 +1215,10 @@ function populateTempSensorSelect(selectedId = "") {
 }
 
 function updateTempRuleUI() {
-  const mode = document.querySelector('input[name="blockControlMode"]:checked')?.value || "time_only";
+  const enabled = document.getElementById("blockTempEnabledInput").checked;
   const box = document.getElementById("tempRuleSection");
-  if (mode === "time_and_temp") {
-    box.classList.remove("hidden");
-  } else {
-    box.classList.add("hidden");
-  }
+  if (enabled) box.classList.remove("hidden");
+  else box.classList.add("hidden");
 
   const tempMode = document.getElementById("blockTempModeSelect").value;
   const target = Number(document.getElementById("blockTempTargetInput").value);
@@ -1208,6 +1235,58 @@ function updateTempRuleUI() {
     const offAt = (target - hyst).toFixed(1);
     hint.textContent = `V tomto časovém okně sepne při překročení ${target.toFixed(1)} °C a vypne po ochlazení na ${offAt} °C.`;
   }
+}
+
+function populateSolarSelects(selectedBatt = "", selectedPower = "") {
+  const battSel = document.getElementById("blockSolarBatterySelect");
+  battSel.innerHTML = '<option value="">— Bez kontroly baterie (jen výkon FVE) —</option>';
+  for (const s of state.solarBatterySensors) {
+    const opt = document.createElement("option");
+    opt.value = s.entity_id;
+    const vText = s.value != null ? ` • ${s.value} ${s.unit}` : "";
+    opt.textContent = `${s.friendly_name} (${s.entity_id})${vText}`;
+    if (s.entity_id === selectedBatt) opt.selected = true;
+    battSel.appendChild(opt);
+  }
+
+  const pwrSel = document.getElementById("blockSolarPowerSelect");
+  pwrSel.innerHTML = "";
+  if (!state.solarPowerSensors.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Nenalezen žádný výkonový senzor (W/kW) v HA";
+    pwrSel.appendChild(opt);
+    return;
+  }
+  for (const s of state.solarPowerSensors) {
+    const opt = document.createElement("option");
+    opt.value = s.entity_id;
+    const vText = s.value != null ? ` • ${s.value} ${s.unit}` : "";
+    opt.textContent = `${s.friendly_name} (${s.entity_id})${vText}`;
+    if (s.entity_id === selectedPower) opt.selected = true;
+    pwrSel.appendChild(opt);
+  }
+  if (!pwrSel.value && pwrSel.options.length) {
+    pwrSel.options[0].selected = true;
+  }
+}
+
+function updateSolarRuleUI() {
+  const enabled = document.getElementById("blockSolarEnabledInput").checked;
+  const box = document.getElementById("solarRuleSection");
+  if (enabled) box.classList.remove("hidden");
+  else box.classList.add("hidden");
+
+  const hasBatt = Boolean(document.getElementById("blockSolarBatterySelect").value);
+  const bOn = document.getElementById("blockSolarBattOnInput").value;
+  const bOff = document.getElementById("blockSolarBattOffInput").value;
+  const pOn = document.getElementById("blockSolarPowerOnInput").value;
+  const pOff = document.getElementById("blockSolarPowerOffInput").value;
+  const delay = document.getElementById("blockSolarDelayInput").value;
+  const hint = document.getElementById("solarRuleHint");
+  const battPart = hasBatt ? `baterie ≥ ${bOn}% a ` : "";
+  const battOffPart = hasBatt ? `baterie < ${bOff}% nebo ` : "";
+  hint.textContent = `Sepne když ${battPart}výkon ≥ ${pOn} W. Vypne když ${battOffPart}výkon < ${pOff} W po dobu ${delay} min.`;
 }
 
 function openBlockModal(scheduleId, block = null) {
@@ -1232,7 +1311,7 @@ function openBlockModal(scheduleId, block = null) {
   });
 
   const hasTemp = Boolean(block?.temp_rule?.enabled);
-  document.querySelector(`input[name="blockControlMode"][value="${hasTemp ? "time_and_temp" : "time_only"}"]`).checked = true;
+  document.getElementById("blockTempEnabledInput").checked = hasTemp;
   populateTempSensorSelect(block?.temp_rule?.sensor_entity_id || "");
   document.getElementById("blockTempModeSelect").value = block?.temp_rule?.mode || "below";
   document.getElementById("blockTempTargetInput").value =
@@ -1240,6 +1319,20 @@ function openBlockModal(scheduleId, block = null) {
   document.getElementById("blockTempHysteresisInput").value =
     block?.temp_rule?.hysteresis != null ? block.temp_rule.hysteresis : 0.5;
   updateTempRuleUI();
+
+  const hasSolar = Boolean(block?.solar_rule?.enabled);
+  document.getElementById("blockSolarEnabledInput").checked = hasSolar;
+  populateSolarSelects(
+    block?.solar_rule?.battery_entity_id || "",
+    block?.solar_rule?.power_entity_id || ""
+  );
+  document.getElementById("blockSolarBattOnInput").value = block?.solar_rule?.battery_on_pct ?? 95;
+  document.getElementById("blockSolarBattOffInput").value = block?.solar_rule?.battery_off_pct ?? 85;
+  document.getElementById("blockSolarPowerOnInput").value = block?.solar_rule?.power_on_w ?? 2000;
+  document.getElementById("blockSolarPowerOffInput").value = block?.solar_rule?.power_off_w ?? 800;
+  document.getElementById("blockSolarInvertInput").checked = Boolean(block?.solar_rule?.invert_power);
+  document.getElementById("blockSolarDelayInput").value = block?.solar_rule?.off_delay_minutes ?? 3;
+  updateSolarRuleUI();
 
   const hasCond = Boolean(block?.condition_rule?.enabled);
   document.getElementById("blockConditionEnabledInput").checked = hasCond;
@@ -1513,12 +1606,18 @@ function initEventListeners() {
     updateFriendlyParamUI(s?.entity_id || "");
   });
 
-  document.querySelectorAll('input[name="blockControlMode"]').forEach((radio) => {
-    radio.addEventListener("change", updateTempRuleUI);
-  });
+  document.getElementById("blockTempEnabledInput").addEventListener("change", updateTempRuleUI);
   document.getElementById("blockTempModeSelect").addEventListener("change", updateTempRuleUI);
   document.getElementById("blockTempTargetInput").addEventListener("input", updateTempRuleUI);
   document.getElementById("blockTempHysteresisInput").addEventListener("input", updateTempRuleUI);
+
+  document.getElementById("blockSolarEnabledInput").addEventListener("change", updateSolarRuleUI);
+  document.getElementById("blockSolarBatterySelect").addEventListener("change", updateSolarRuleUI);
+  document.getElementById("blockSolarBattOnInput").addEventListener("input", updateSolarRuleUI);
+  document.getElementById("blockSolarBattOffInput").addEventListener("input", updateSolarRuleUI);
+  document.getElementById("blockSolarPowerOnInput").addEventListener("input", updateSolarRuleUI);
+  document.getElementById("blockSolarPowerOffInput").addEventListener("input", updateSolarRuleUI);
+  document.getElementById("blockSolarDelayInput").addEventListener("input", updateSolarRuleUI);
 
   // Demo temperature simulator controls
   const applyDemoTemp = async (newTemp) => {
@@ -1649,9 +1748,7 @@ function initEventListeners() {
     }
 
     let temp_rule = null;
-    const controlMode =
-      document.querySelector('input[name="blockControlMode"]:checked')?.value || "time_only";
-    if (controlMode === "time_and_temp") {
+    if (document.getElementById("blockTempEnabledInput").checked) {
       const sensorId = document.getElementById("blockTempSensorSelect").value;
       const targetTemp = Number(document.getElementById("blockTempTargetInput").value);
       const hysteresis = Number(document.getElementById("blockTempHysteresisInput").value);
@@ -1669,6 +1766,26 @@ function initEventListeners() {
         mode: document.getElementById("blockTempModeSelect").value,
         target_temp: targetTemp,
         hysteresis: Number.isNaN(hysteresis) ? 0.5 : hysteresis,
+      };
+    }
+
+    let solar_rule = null;
+    if (document.getElementById("blockSolarEnabledInput").checked) {
+      const powerId = document.getElementById("blockSolarPowerSelect").value;
+      if (!powerId) {
+        showToast("Vyber senzor výkonu FVE / přetoku", true);
+        return;
+      }
+      solar_rule = {
+        enabled: true,
+        battery_entity_id: document.getElementById("blockSolarBatterySelect").value || null,
+        battery_on_pct: Number(document.getElementById("blockSolarBattOnInput").value) || 95,
+        battery_off_pct: Number(document.getElementById("blockSolarBattOffInput").value) || 85,
+        power_entity_id: powerId,
+        power_on_w: Number(document.getElementById("blockSolarPowerOnInput").value) || 2000,
+        power_off_w: Number(document.getElementById("blockSolarPowerOffInput").value) || 800,
+        invert_power: document.getElementById("blockSolarInvertInput").checked,
+        off_delay_minutes: Math.max(0, Number(document.getElementById("blockSolarDelayInput").value) || 0),
       };
     }
 
@@ -1701,6 +1818,7 @@ function initEventListeners() {
       color: document.getElementById("blockColorInput").value,
       enabled: document.getElementById("blockEnabledInput").checked,
       temp_rule,
+      solar_rule,
       condition_rule,
       on_start,
       on_end,

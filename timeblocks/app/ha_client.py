@@ -186,6 +186,33 @@ class HomeAssistantClient:
                 "state": "1",
                 "attributes": {"friendly_name": "Doma (počet osob)"},
             },
+            "sensor.fve_baterie": {
+                "entity_id": "sensor.fve_baterie",
+                "state": "96",
+                "attributes": {
+                    "friendly_name": "FVE Baterie (SoC)",
+                    "unit_of_measurement": "%",
+                    "device_class": "battery",
+                },
+            },
+            "sensor.fve_vykon": {
+                "entity_id": "sensor.fve_vykon",
+                "state": "3200",
+                "attributes": {
+                    "friendly_name": "FVE Výkon panelů",
+                    "unit_of_measurement": "W",
+                    "device_class": "power",
+                },
+            },
+            "sensor.fve_pretok": {
+                "entity_id": "sensor.fve_pretok",
+                "state": "-1800",
+                "attributes": {
+                    "friendly_name": "FVE Přetok do sítě (záporný = export)",
+                    "unit_of_measurement": "W",
+                    "device_class": "power",
+                },
+            },
         }
 
     def _headers(self) -> dict[str, str]:
@@ -385,6 +412,82 @@ class HomeAssistantClient:
         except Exception as exc:
             logger.warning("Nepodařilo se načíst stav pro %s: %s", entity_id, exc)
             return None
+
+    async def get_entity_numeric(
+        self,
+        entity_id: str,
+        convert_kw_to_w: bool = False,
+    ) -> float | None:
+        """Read numeric state of a sensor; optionally converts kW values to Watts."""
+        if self.mode == "demo":
+            state_obj = self._demo_states.get(entity_id)
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=6.0) as client:
+                    resp = await client.get(
+                        f"{self.base_url}/states/{entity_id}", headers=self._headers()
+                    )
+                    resp.raise_for_status()
+                    state_obj = resp.json()
+            except Exception as exc:
+                logger.warning("Nepodařilo se načíst číselný stav pro %s: %s", entity_id, exc)
+                return None
+
+        if not state_obj:
+            return None
+        raw = state_obj.get("state")
+        if raw in (None, "unknown", "unavailable", ""):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if convert_kw_to_w:
+            unit = str((state_obj.get("attributes") or {}).get("unit_of_measurement", "")).strip()
+            if unit.lower() == "kw":
+                val *= 1000.0
+        return val
+
+    async def get_solar_sensors(self) -> dict[str, list[dict[str, Any]]]:
+        """Return battery (%) and power (W/kW) sensors for FVE/solar rules."""
+        if self.mode == "demo":
+            raw_states = list(self._demo_states.values())
+        else:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(f"{self.base_url}/states", headers=self._headers())
+                resp.raise_for_status()
+                raw_states = resp.json()
+
+        battery_sensors: list[dict[str, Any]] = []
+        power_sensors: list[dict[str, Any]] = []
+
+        for item in raw_states:
+            entity_id = item.get("entity_id", "")
+            if not entity_id.startswith("sensor."):
+                continue
+            attrs = item.get("attributes") or {}
+            dev_class = str(attrs.get("device_class", "")).lower()
+            unit = str(attrs.get("unit_of_measurement", "")).strip()
+            raw_val = item.get("state")
+            try:
+                num_val: float | None = float(raw_val)
+            except (TypeError, ValueError):
+                num_val = None
+
+            entry = {
+                "entity_id": entity_id,
+                "friendly_name": attrs.get("friendly_name", entity_id),
+                "value": num_val,
+                "unit": unit,
+            }
+            if dev_class == "battery" or unit == "%":
+                battery_sensors.append(entry)
+            if dev_class == "power" or unit.lower() in ("w", "kw"):
+                power_sensors.append(entry)
+
+        battery_sensors.sort(key=lambda e: e["friendly_name"].lower())
+        power_sensors.sort(key=lambda e: e["friendly_name"].lower())
+        return {"battery_sensors": battery_sensors, "power_sensors": power_sensors}
 
     async def get_sun_times(self, time_zone: str = "Europe/Prague") -> tuple[int, int]:
         """Return (sunrise_minutes, sunset_minutes) in local time."""

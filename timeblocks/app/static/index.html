@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TimeBlocks – Časové automatizace pro HA</title>
-  <link rel="stylesheet" href="static/styles.css?v=0.2.2" />
+  <link rel="stylesheet" href="static/styles.css?v=0.3.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -12,7 +12,7 @@
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">⏱</div>
         <div>
-          <h1>TimeBlocks <span class="badge" id="versionBadge">v0.2.2</span></h1>
+          <h1>TimeBlocks <span class="badge" id="versionBadge">v0.3.0</span></h1>
           <p class="subtitle">Jednoduché časové bločky „od kdy do kdy“ pro Home Assistant</p>
         </div>
       </div>
@@ -302,15 +302,15 @@
         </label>
 
         <div class="form-group">
-          <label>Režim řízení</label>
+          <label>Doplňkové řízení v časovém okně <span class="field-hint">(lze i kombinovat, např. FVE + max. teplota bojleru)</span></label>
           <div class="mode-toggle" id="blockControlModeToggle">
             <label>
-              <input type="radio" name="blockControlMode" value="time_only" checked />
-              <span>🕒 Pouze podle času</span>
+              <input type="checkbox" id="blockTempEnabledInput" />
+              <span>🌡 Řízení teplotou</span>
             </label>
             <label>
-              <input type="radio" name="blockControlMode" value="time_and_temp" />
-              <span>🌡 Čas + teplota</span>
+              <input type="checkbox" id="blockSolarEnabledInput" />
+              <span>☀️ Fotovoltaika (FVE)</span>
             </label>
           </div>
         </div>
@@ -340,6 +340,48 @@
             </div>
           </div>
           <p class="field-hint" id="tempRuleHint"></p>
+        </div>
+
+        <div class="solar-rule-box hidden" id="solarRuleSection">
+          <div class="form-group">
+            <label for="blockSolarBatterySelect">Senzor baterie FVE (volitelné — %)</label>
+            <select id="blockSolarBatterySelect"></select>
+          </div>
+          <div class="time-row">
+            <div class="form-group">
+              <label for="blockSolarBattOnInput">Zapnout od baterie (%)</label>
+              <input type="number" id="blockSolarBattOnInput" min="0" max="100" step="1" value="95" />
+            </div>
+            <div class="form-group">
+              <label for="blockSolarBattOffInput">Vypnout pod baterií (%)</label>
+              <input type="number" id="blockSolarBattOffInput" min="0" max="100" step="1" value="85" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="blockSolarPowerSelect">Senzor výkonu FVE / přetoku (W nebo kW)</label>
+            <select id="blockSolarPowerSelect"></select>
+          </div>
+          <div class="time-row">
+            <div class="form-group">
+              <label for="blockSolarPowerOnInput">Zapnout od výkonu (W)</label>
+              <input type="number" id="blockSolarPowerOnInput" min="0" max="100000" step="100" value="2000" />
+            </div>
+            <div class="form-group">
+              <label for="blockSolarPowerOffInput">Vypnout pod výkonem (W)</label>
+              <input type="number" id="blockSolarPowerOffInput" min="0" max="100000" step="100" value="800" />
+            </div>
+          </div>
+          <div class="time-row">
+            <label class="inline-check">
+              <input type="checkbox" id="blockSolarInvertInput" />
+              <span>Obrátit znaménko (přetok jako záporné W)</span>
+            </label>
+            <div class="form-group">
+              <label for="blockSolarDelayInput">Ochrana proti mrakům (min)</label>
+              <input type="number" id="blockSolarDelayInput" min="0" max="60" step="1" value="3" />
+            </div>
+          </div>
+          <p class="field-hint" id="solarRuleHint"></p>
         </div>
 
         <label class="inline-check">
@@ -446,6 +488,6 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="static/app.js?v=0.2.2"></script>
+  <script src="static/app.js?v=0.3.0"></script>
 </body>
 </html>

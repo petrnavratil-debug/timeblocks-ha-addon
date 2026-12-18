@@ -65,7 +65,7 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
             if start_scheduler:
                 await scheduler.stop()
 
-    app = FastAPI(title="TimeBlocks – HA Add-on", version="0.2.2", lifespan=lifespan)
+    app = FastAPI(title="TimeBlocks – HA Add-on", version="0.3.0", lifespan=lifespan)
     app.state.storage = storage
     app.state.ha_client = ha_client
     app.state.scheduler = scheduler
@@ -83,7 +83,7 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
         now = scheduler.current_local_time()
         sunrise_m, sunset_m = await ha_client.get_sun_times(info.time_zone)
         return {
-            "version": "0.2.2",
+            "version": "0.3.0",
             "mode": info.mode,
             "connected": info.connected,
             "location_name": info.location_name,
@@ -118,6 +118,13 @@ def create_app(data_dir: str | Path | None = None, start_scheduler: bool = True)
         try:
             entities = await ha_client.get_condition_entities()
             return {"entities": entities}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Chyba komunikace s Home Assistant: {exc}") from exc
+
+    @app.get("/api/solar-sensors")
+    async def list_solar_sensors() -> dict[str, Any]:
+        try:
+            return await ha_client.get_solar_sensors()
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Chyba komunikace s Home Assistant: {exc}") from exc
 

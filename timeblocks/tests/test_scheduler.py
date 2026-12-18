@@ -12,12 +12,14 @@ from app.models import (
     OperationModeUpdate,
     Schedule,
     ScheduleCreate,
+    SolarRule,
     TemperatureRule,
     TimeBlock,
 )
 from app.scheduler import (
     TimeBlockScheduler,
     evaluate_condition_rule,
+    evaluate_solar_gate,
     evaluate_temperature_gate,
     find_active_block,
     is_block_active_at,
@@ -473,6 +475,100 @@ def test_scheduler_enforce_state_auto_recovery_and_cooldown(tmp_path) -> None:
         events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 13, 0))
         assert len(events) == 1
         assert events[0].event == "enforce_off"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+    asyncio.run(run())
+
+
+def test_solar_gate_hysteresis_and_inverted_export() -> None:
+    rule = SolarRule(
+        battery_entity_id="sensor.fve_baterie",
+        battery_on_pct=95,
+        battery_off_pct=85,
+        power_entity_id="sensor.fve_vykon",
+        power_on_w=2000,
+        power_off_w=800,
+    )
+    assert evaluate_solar_gate(rule, False, 90, 3000) is False  # battery not full yet
+    assert evaluate_solar_gate(rule, False, 96, 1500) is False  # power too low
+    assert evaluate_solar_gate(rule, False, 96, 2500) is True  # both OK -> ON
+    # Deadband while running (90% >= 85%, 1000W >= 800W) -> stays ON
+    assert evaluate_solar_gate(rule, True, 90, 1000) is True
+    assert evaluate_solar_gate(rule, True, 84, 3000) is False  # battery dropped below 85%
+
+    inv_rule = SolarRule(
+        power_entity_id="sensor.fve_pretok",
+        power_on_w=1500,
+        power_off_w=500,
+        invert_power=True,
+    )
+    assert evaluate_solar_gate(inv_rule, False, None, -1800) is True
+    assert evaluate_solar_gate(inv_rule, False, None, -1000) is False
+
+
+def test_scheduler_solar_cloud_buffer_and_temp_cap(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Bojler FVE přebytky",
+                entity_id="switch.bojler",
+                blocks=[
+                    TimeBlock(
+                        id="fve1",
+                        start_time="09:00",
+                        end_time="17:00",
+                        days=[0],
+                        solar_rule=SolarRule(
+                            battery_entity_id="sensor.fve_baterie",
+                            battery_on_pct=95,
+                            battery_off_pct=85,
+                            power_entity_id="sensor.fve_vykon",
+                            power_on_w=2000,
+                            power_off_w=800,
+                            off_delay_minutes=3,
+                        ),
+                        temp_rule=TemperatureRule(
+                            sensor_entity_id="sensor.teplota_bojler",
+                            mode="below",
+                            target_temp=65.0,
+                            hysteresis=1.0,
+                        ),
+                    )
+                ],
+            )
+        )
+
+        # Sunny + full battery (96%, 3200W) + boiler 44°C -> turns ON
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 0))
+        assert len(events) == 1
+        assert events[0].event == "solar_on"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # Passing cloud drops PV to 400W -> stays ON during 3-minute cloud buffer
+        ha_client._demo_states["sensor.fve_vykon"]["state"] = "400"
+        assert await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 1)) == []
+        assert await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 3)) == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+        # After 3 full minutes of cloud (10:04) -> turns OFF (solar_off)
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 4))
+        assert len(events) == 1
+        assert events[0].event == "solar_off"
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # Sun returns (3000W) -> turns back ON, then boiler hits 66.5°C -> temp_off stops it!
+        ha_client._demo_states["sensor.fve_vykon"]["state"] = "3000"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 10))
+        assert events[0].event == "solar_on"
+
+        ha_client.set_demo_temperature("sensor.teplota_bojler", 66.5)
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 20))
+        assert len(events) == 1
+        assert events[0].event == "temp_off"
         assert ha_client._demo_states["switch.bojler"]["state"] == "off"
 
     asyncio.run(run())

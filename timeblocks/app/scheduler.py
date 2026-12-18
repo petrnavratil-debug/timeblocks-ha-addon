@@ -14,6 +14,7 @@ from .models import (
     OperationMode,
     Schedule,
     ScheduleUpdate,
+    SolarRule,
     TemperatureRule,
     TimeBlock,
     parse_time_to_minutes,
@@ -197,6 +198,29 @@ def evaluate_temperature_gate(
     return current_temp > rule.target_temp
 
 
+def evaluate_solar_gate(
+    rule: SolarRule,
+    currently_on: bool,
+    battery_pct: float | None,
+    power_w: float | None,
+) -> bool | None:
+    """Evaluate FVE surplus rule (battery % + PV/export W with hysteresis)."""
+    if power_w is None:
+        return None
+    if rule.battery_entity_id and battery_pct is None:
+        return None
+
+    effective_power = -power_w if rule.invert_power else power_w
+    if currently_on:
+        battery_ok = (rule.battery_entity_id is None) or (battery_pct is not None and battery_pct >= rule.battery_off_pct)
+        power_ok = effective_power >= rule.power_off_w
+        return battery_ok and power_ok
+
+    battery_ok = (rule.battery_entity_id is None) or (battery_pct is not None and battery_pct >= rule.battery_on_pct)
+    power_ok = effective_power >= rule.power_on_w
+    return battery_ok and power_ok
+
+
 def default_start_action(entity_id: str) -> BlockAction:
     domain = entity_id.split(".", 1)[0] if "." in entity_id else "homeassistant"
     if domain == "cover":
@@ -228,6 +252,7 @@ class TimeBlockScheduler:
         self._sun_times: tuple[int, int] = (7 * 60 + 45, 16 * 60 + 5)
         self._active_mode_reasons: dict[str, list[str]] = {}
         self._last_enforce_at: dict[str, datetime] = {}
+        self._solar_low_since: dict[str, datetime] = {}
 
     @property
     def active_mode_ids(self) -> set[str]:
@@ -343,6 +368,7 @@ class TimeBlockScheduler:
                 del self._active_blocks[old_id]
                 self._window_blocks.pop(old_id, None)
                 self._last_enforce_at.pop(old_id, None)
+                self._solar_low_since.pop(old_id, None)
 
         events: list[ExecutionLogEntry] = []
 
@@ -373,17 +399,19 @@ class TimeBlockScheduler:
             has_temp_rule = bool(
                 active_block and active_block.temp_rule and active_block.temp_rule.enabled
             )
+            has_solar_rule = bool(
+                active_block and active_block.solar_rule and active_block.solar_rule.enabled
+            )
             has_cond_rule = bool(
                 active_block and active_block.condition_rule and active_block.condition_rule.enabled
             )
+            has_any_gate = has_temp_rule or has_solar_rule or has_cond_rule
 
             if schedule.id not in self._active_blocks:
                 self._window_blocks[schedule.id] = window_block_id
                 if is_startup and not reconcile:
                     self._active_blocks[schedule.id] = (
-                        window_block_id
-                        if (active_block and not has_temp_rule and not has_cond_rule)
-                        else None
+                        window_block_id if (active_block and not has_any_gate) else None
                     )
                     continue
 
@@ -391,9 +419,9 @@ class TimeBlockScheduler:
                     self._active_blocks[schedule.id] = None
                     continue
 
-                if has_temp_rule or has_cond_rule:
+                if has_any_gate:
                     should_on, event_name, note = await self._evaluate_block_gates(
-                        active_block, currently_on=False
+                        schedule.id, active_block, currently_on=False, eval_time=eval_time
                     )
                     if should_on is True:
                         self._active_blocks[schedule.id] = active_block.id
@@ -423,6 +451,7 @@ class TimeBlockScheduler:
             self._window_blocks[schedule.id] = window_block_id
 
             if active_block is None:
+                self._solar_low_since.pop(schedule.id, None)
                 if prev_output_id is not None:
                     self._active_blocks[schedule.id] = None
                     if schedule.entity_id in entities_claimed_on:
@@ -435,10 +464,13 @@ class TimeBlockScheduler:
                     events.append(entry)
                 continue
 
-            if has_temp_rule or has_cond_rule:
+            if has_any_gate:
                 currently_on_for_block = prev_output_id == active_block.id
                 should_on, event_name, note = await self._evaluate_block_gates(
-                    active_block, currently_on=currently_on_for_block
+                    schedule.id,
+                    active_block,
+                    currently_on=currently_on_for_block,
+                    eval_time=eval_time,
                 )
                 if should_on is None:
                     continue
@@ -456,7 +488,7 @@ class TimeBlockScheduler:
                         entry = await self._execute_boost_action(schedule, active=False)
                     else:
                         prev_block = next((b for b in schedule.blocks if b.id == prev_output_id), active_block)
-                        off_event = "temp_off" if has_temp_rule else "block_end"
+                        off_event = event_name if event_name in ("solar_off", "temp_off") else "block_end"
                         entry = await self._execute_block_end(
                             schedule, prev_block, event=off_event, extra_note=note
                         )
@@ -543,10 +575,12 @@ class TimeBlockScheduler:
 
     async def _evaluate_block_gates(
         self,
+        schedule_id: str,
         block: TimeBlock,
         currently_on: bool,
+        eval_time: datetime,
     ) -> tuple[bool | None, str, str]:
-        """Evaluate ConditionRule and TemperatureRule. Returns (desired_on, event_name, note)."""
+        """Evaluate ConditionRule, SolarRule (with cloud buffer), and TemperatureRule."""
         notes: list[str] = []
 
         if block.condition_rule and block.condition_rule.enabled:
@@ -556,15 +590,55 @@ class TimeBlockScheduler:
                 return None, "block_start", ""
             notes.append(f"podmínka {block.condition_rule.entity_id}={actual_state}")
             if not cond_ok:
+                self._solar_low_since.pop(schedule_id, None)
                 return False, "block_end", f" ({'; '.join(notes)})"
 
         if block.temp_rule and block.temp_rule.enabled:
             temp_val = await self.ha_client.get_entity_temperature(block.temp_rule.sensor_entity_id)
-            gate = evaluate_temperature_gate(block.temp_rule, currently_on, temp_val)
-            if gate is None:
+            temp_gate = evaluate_temperature_gate(block.temp_rule, currently_on, temp_val)
+            if temp_gate is None:
                 return None, "temp_on", ""
             notes.append(self._format_temp_note(block.temp_rule, temp_val).strip())
-            return gate, ("temp_on" if gate else "temp_off"), f" ({'; '.join(notes)})"
+            if not temp_gate:
+                self._solar_low_since.pop(schedule_id, None)
+                return False, "temp_off", f" ({'; '.join(notes)})"
+
+        if block.solar_rule and block.solar_rule.enabled:
+            rule = block.solar_rule
+            batt_pct = (
+                await self.ha_client.get_entity_numeric(rule.battery_entity_id)
+                if rule.battery_entity_id
+                else None
+            )
+            power_w = await self.ha_client.get_entity_numeric(
+                rule.power_entity_id, convert_kw_to_w=True
+            )
+            solar_gate = evaluate_solar_gate(rule, currently_on, batt_pct, power_w)
+            if solar_gate is None:
+                return None, "solar_on", ""
+
+            eff_w = (-power_w if rule.invert_power else power_w) if power_w is not None else 0.0
+            batt_txt = f"baterie {batt_pct:.0f}%, " if batt_pct is not None else ""
+            notes.append(f"FVE {batt_txt}výkon {eff_w:.0f} W")
+
+            if solar_gate:
+                self._solar_low_since.pop(schedule_id, None)
+                return True, "solar_on", f" ({'; '.join(notes)})"
+
+            # Cloud buffer: keep running for off_delay_minutes before turning OFF
+            if currently_on and rule.off_delay_minutes > 0:
+                low_since = self._solar_low_since.get(schedule_id)
+                if low_since is None:
+                    self._solar_low_since[schedule_id] = eval_time
+                    return True, "solar_on", f" ({'; '.join(notes)})"
+                elapsed = (eval_time - low_since).total_seconds()
+                if elapsed < rule.off_delay_minutes * 60:
+                    return True, "solar_on", f" ({'; '.join(notes)})"
+            self._solar_low_since.pop(schedule_id, None)
+            return False, "solar_off", f" ({'; '.join(notes)})"
+
+        if block.temp_rule and block.temp_rule.enabled:
+            return True, "temp_on", f" ({'; '.join(notes)})"
 
         return True, "block_start", (f" ({'; '.join(notes)})" if notes else "")
 
@@ -636,7 +710,9 @@ class TimeBlockScheduler:
         active_block = find_active_block(schedule, now, sun_times=self._sun_times)
         self._window_blocks[schedule.id] = active_block.id if active_block else None
         if active_block:
-            should_on, _, note = await self._evaluate_block_gates(active_block, currently_on=False)
+            should_on, _, note = await self._evaluate_block_gates(
+                schedule.id, active_block, currently_on=False, eval_time=now
+            )
             if should_on:
                 self._active_blocks[schedule.id] = active_block.id
                 return await self._execute_block_start(

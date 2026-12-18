@@ -218,3 +218,40 @@ def test_api_modes_crud_and_schedule_filtering(tmp_path) -> None:
     assert client.delete(f"/api/modes/{mode_id}").status_code == 200
     after_del = client.get("/api/schedules").json()["schedules"][0]
     assert after_del["mode_ids"] == []
+
+
+def test_api_solar_sensors_and_schedule(tmp_path) -> None:
+    app = create_app(data_dir=tmp_path, start_scheduler=False)
+    client = TestClient(app)
+
+    solar = client.get("/api/solar-sensors").json()
+    assert any(s["entity_id"] == "sensor.fve_baterie" for s in solar["battery_sensors"])
+    assert any(s["entity_id"] == "sensor.fve_vykon" for s in solar["power_sensors"])
+
+    res = client.post(
+        "/api/schedules",
+        json={
+            "name": "Filtrace bazénu z FVE",
+            "entity_id": "switch.cerpadlo_bazen",
+            "blocks": [
+                {
+                    "start_time": "00:00",
+                    "end_time": "24:00",
+                    "days": [0, 1, 2, 3, 4, 5, 6],
+                    "solar_rule": {
+                        "enabled": True,
+                        "battery_entity_id": "sensor.fve_baterie",
+                        "battery_on_pct": 95,
+                        "battery_off_pct": 85,
+                        "power_entity_id": "sensor.fve_vykon",
+                        "power_on_w": 2000,
+                        "power_off_w": 800,
+                        "off_delay_minutes": 3,
+                    },
+                }
+            ],
+        },
+    )
+    assert res.status_code == 201
+    # Demo FVE starts at 96% and 3200W -> immediately turns ON!
+    assert res.json()["schedule"]["output_active"] is True

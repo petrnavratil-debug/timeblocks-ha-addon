@@ -55,6 +55,20 @@ class ConditionRule(BaseModel):
     value: str = Field(..., min_length=1, max_length=120)
 
 
+class SolarRule(BaseModel):
+    """Optional PV/solar surplus rule (battery SoC + PV power/grid export + cloud buffer)."""
+
+    enabled: bool = True
+    battery_entity_id: str | None = Field(default=None, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
+    battery_on_pct: float = Field(default=95.0, ge=0.0, le=100.0)
+    battery_off_pct: float = Field(default=85.0, ge=0.0, le=100.0)
+    power_entity_id: str = Field(..., min_length=3, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
+    power_on_w: float = Field(default=2000.0, ge=0.0, le=100000.0)
+    power_off_w: float = Field(default=800.0, ge=0.0, le=100000.0)
+    invert_power: bool = False
+    off_delay_minutes: int = Field(default=3, ge=0, le=60)
+
+
 class TimeBlock(BaseModel):
     """A single visual time window (from start_time to end_time) on selected weekdays."""
 
@@ -73,6 +87,7 @@ class TimeBlock(BaseModel):
     enabled: bool = True
     color: str = Field(default="#3b82f6")
     temp_rule: TemperatureRule | None = None
+    solar_rule: SolarRule | None = None
     condition_rule: ConditionRule | None = None
     on_start: BlockAction | None = None
     on_end: BlockAction | None = None
@@ -218,6 +233,8 @@ class ExecutionLogEntry(BaseModel):
         "block_end",
         "temp_on",
         "temp_off",
+        "solar_on",
+        "solar_off",
         "boost_on",
         "boost_off",
         "enforce_on",
