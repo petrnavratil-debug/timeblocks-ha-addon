@@ -72,11 +72,15 @@ class SolarRule(BaseModel):
     probe_interval_minutes: int = Field(default=20, ge=5, le=180)
     weather_entity_id: str | None = Field(default=None, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     weather_allow_partlycloudy: bool = True
+    voltage_entity_id: str | None = Field(default=None, pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
+    voltage_min_v: float = Field(default=250.0, ge=0.0, le=1500.0)
 
     @model_validator(mode="after")
     def validate_solar_sources(self) -> SolarRule:
-        if not self.battery_entity_id and not self.power_entity_id:
-            raise ValueError("SolarRule requires at least battery_entity_id or power_entity_id")
+        if not self.battery_entity_id and not self.power_entity_id and not self.voltage_entity_id:
+            raise ValueError(
+                "SolarRule requires at least battery_entity_id, power_entity_id, or voltage_entity_id"
+            )
         return self
 
 

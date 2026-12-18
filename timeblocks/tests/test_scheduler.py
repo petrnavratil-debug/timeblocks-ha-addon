@@ -685,3 +685,57 @@ def test_solar_battery_only_mode(tmp_path) -> None:
         assert len(events) == 1 and events[0].event == "solar_off"
 
     asyncio.run(run())
+
+
+def test_solar_pv_voltage_gate_allows_vmp_drop_under_load(tmp_path) -> None:
+    async def run() -> None:
+        storage = JsonStorage(data_dir=tmp_path)
+        ha_client = HomeAssistantClient()
+        scheduler = TimeBlockScheduler(storage=storage, ha_client=ha_client)
+
+        storage.create_schedule(
+            ScheduleCreate(
+                name="Bojler s napětím PV",
+                entity_id="switch.bojler",
+                blocks=[
+                    TimeBlock(
+                        id="volt1",
+                        start_time="09:00",
+                        end_time="17:00",
+                        days=[0],
+                        solar_rule=SolarRule(
+                            battery_entity_id="sensor.fve_baterie",
+                            battery_on_pct=95,
+                            battery_off_pct=85,
+                            power_entity_id="sensor.fve_vykon",
+                            power_on_w=2000,
+                            power_off_w=800,
+                            voltage_entity_id="sensor.fve_napeti_pv1",
+                            voltage_min_v=320.0,
+                            probe_mode=True,
+                            probe_duration_seconds=60,
+                        ),
+                    )
+                ],
+            )
+        )
+
+        # Low PV voltage (180V < 320V) -> blocks probe even when battery is full
+        ha_client._demo_states["sensor.fve_baterie"]["state"] = "98"
+        ha_client._demo_states["sensor.fve_vykon"]["state"] = "150"
+        ha_client._demo_states["sensor.fve_napeti_pv1"]["state"] = "180.0"
+        assert await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 0)) == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "off"
+
+        # High open-circuit PV voltage (385V >= 320V) -> starts probe
+        ha_client._demo_states["sensor.fve_napeti_pv1"]["state"] = "385.0"
+        events = await scheduler.evaluate_once(now=dt(2026, 12, 7, 10, 5))
+        assert len(events) == 1 and events[0].event == "solar_on"
+
+        # Under load, voltage naturally drops from Voc (385V) to Vmp (290V), power ramps to 2600W -> stays ON!
+        ha_client._demo_states["sensor.fve_napeti_pv1"]["state"] = "290.0"
+        ha_client._demo_states["sensor.fve_vykon"]["state"] = "2600"
+        assert await scheduler.evaluate_once(now=datetime(2026, 12, 7, 10, 6, 5)) == []
+        assert ha_client._demo_states["switch.bojler"]["state"] == "on"
+
+    asyncio.run(run())

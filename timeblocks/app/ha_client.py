@@ -213,6 +213,15 @@ class HomeAssistantClient:
                     "device_class": "power",
                 },
             },
+            "sensor.fve_napeti_pv1": {
+                "entity_id": "sensor.fve_napeti_pv1",
+                "state": "385.0",
+                "attributes": {
+                    "friendly_name": "FVE Napětí PV1 stringu",
+                    "unit_of_measurement": "V",
+                    "device_class": "voltage",
+                },
+            },
             "weather.forecast_home": {
                 "entity_id": "weather.forecast_home",
                 "state": "sunny",
@@ -468,6 +477,7 @@ class HomeAssistantClient:
 
         battery_sensors: list[dict[str, Any]] = []
         power_sensors: list[dict[str, Any]] = []
+        voltage_sensors: list[dict[str, Any]] = []
         weather_entities: list[dict[str, Any]] = []
 
         for item in raw_states:
@@ -502,13 +512,17 @@ class HomeAssistantClient:
                 battery_sensors.append(entry)
             if dev_class == "power" or unit.lower() in ("w", "kw"):
                 power_sensors.append(entry)
+            if dev_class == "voltage" or unit.lower() == "v":
+                voltage_sensors.append(entry)
 
         battery_sensors.sort(key=lambda e: e["friendly_name"].lower())
         power_sensors.sort(key=lambda e: e["friendly_name"].lower())
+        voltage_sensors.sort(key=lambda e: e["friendly_name"].lower())
         weather_entities.sort(key=lambda e: e["friendly_name"].lower())
         return {
             "battery_sensors": battery_sensors,
             "power_sensors": power_sensors,
+            "voltage_sensors": voltage_sensors,
             "weather_entities": weather_entities,
         }
 

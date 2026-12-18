@@ -227,6 +227,8 @@ def test_api_solar_sensors_and_schedule(tmp_path) -> None:
     solar = client.get("/api/solar-sensors").json()
     assert any(s["entity_id"] == "sensor.fve_baterie" for s in solar["battery_sensors"])
     assert any(s["entity_id"] == "sensor.fve_vykon" for s in solar["power_sensors"])
+    assert any(s["entity_id"] == "sensor.fve_napeti_pv1" for s in solar["voltage_sensors"])
+    assert any(w["entity_id"] == "weather.forecast_home" for w in solar["weather_entities"])
 
     res = client.post(
         "/api/schedules",

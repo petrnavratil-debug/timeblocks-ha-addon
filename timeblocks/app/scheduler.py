@@ -650,6 +650,18 @@ class TimeBlockScheduler:
                 if rule.weather_entity_id
                 else True
             )
+            pv_voltage = (
+                await self.ha_client.get_entity_numeric(rule.voltage_entity_id)
+                if rule.voltage_entity_id
+                else None
+            )
+            if rule.voltage_entity_id and pv_voltage is None:
+                return None, "solar_on", ""
+            voltage_ok = (
+                (pv_voltage >= rule.voltage_min_v)
+                if (rule.voltage_entity_id and pv_voltage is not None)
+                else True
+            )
 
             solar_gate = evaluate_solar_gate(rule, currently_on, batt_pct, power_w)
             if solar_gate is None:
@@ -661,6 +673,8 @@ class TimeBlockScheduler:
                 parts.append(f"baterie {batt_pct:.0f}%")
             if eff_w is not None:
                 parts.append(f"výkon {eff_w:.0f} W")
+            if pv_voltage is not None:
+                parts.append(f"napětí {pv_voltage:.0f} V")
             if weather_raw:
                 parts.append(f"počasí {weather_raw}")
             notes.append(f"FVE {', '.join(parts)}")
@@ -686,7 +700,7 @@ class TimeBlockScheduler:
                     )
 
                 if not currently_on:
-                    if weather_ok is False:
+                    if weather_ok is False or not voltage_ok:
                         return False, "solar_off", f" ({'; '.join(notes)})"
                     if solar_gate:
                         self._solar_low_since.pop(schedule_id, None)
@@ -706,7 +720,7 @@ class TimeBlockScheduler:
                     return False, "solar_off", f" ({'; '.join(notes)})"
 
             # Standard solar check (or steady state after successful probe)
-            if not currently_on and weather_ok is False:
+            if not currently_on and (weather_ok is False or not voltage_ok):
                 return False, "solar_off", f" ({'; '.join(notes)})"
 
             if solar_gate:

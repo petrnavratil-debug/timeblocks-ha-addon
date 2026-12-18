@@ -11,6 +11,7 @@ const state = {
   tempSensors: [],
   solarBatterySensors: [],
   solarPowerSensors: [],
+  solarVoltageSensors: [],
   weatherEntities: [],
   conditionEntities: [],
   modes: [],
@@ -190,6 +191,7 @@ async function loadAll() {
     state.tempSensors = tempSensorsData.sensors || [];
     state.solarBatterySensors = solarSensorsData.battery_sensors || [];
     state.solarPowerSensors = solarSensorsData.power_sensors || [];
+    state.solarVoltageSensors = solarSensorsData.voltage_sensors || [];
     state.weatherEntities = solarSensorsData.weather_entities || [];
     state.conditionEntities = condEntitiesData.entities || [];
     state.modes = modesData.modes || [];
@@ -279,6 +281,9 @@ function formatSolarBadge(block) {
   }
   if (block.solar_rule.power_entity_id) {
     parts.push(`☀️≥${block.solar_rule.power_on_w}W`);
+  }
+  if (block.solar_rule.voltage_entity_id) {
+    parts.push(`≥${block.solar_rule.voltage_min_v}V`);
   }
   if (block.solar_rule.probe_mode) {
     parts.push("⚡test");
@@ -1247,7 +1252,12 @@ function updateTempRuleUI() {
   }
 }
 
-function populateSolarSelects(selectedBatt = "", selectedPower = "", selectedWeather = "") {
+function populateSolarSelects(
+  selectedBatt = "",
+  selectedPower = "",
+  selectedWeather = "",
+  selectedVoltage = ""
+) {
   const battSel = document.getElementById("blockSolarBatterySelect");
   battSel.innerHTML = '<option value="">— Bez kontroly baterie (jen výkon FVE) —</option>';
   for (const s of state.solarBatterySensors) {
@@ -1268,6 +1278,17 @@ function populateSolarSelects(selectedBatt = "", selectedPower = "", selectedWea
     opt.textContent = `${s.friendly_name} (${s.entity_id})${vText}`;
     if (s.entity_id === selectedPower) opt.selected = true;
     pwrSel.appendChild(opt);
+  }
+
+  const voltSel = document.getElementById("blockSolarVoltageSelect");
+  voltSel.innerHTML = '<option value="">— Nekontrolovat napětí panelů —</option>';
+  for (const s of state.solarVoltageSensors) {
+    const opt = document.createElement("option");
+    opt.value = s.entity_id;
+    const vText = s.value != null ? ` • ${s.value} ${s.unit}` : "";
+    opt.textContent = `${s.friendly_name} (${s.entity_id})${vText}`;
+    if (s.entity_id === selectedVoltage) opt.selected = true;
+    voltSel.appendChild(opt);
   }
 
   const weatherSel = document.getElementById("blockSolarWeatherSelect");
@@ -1352,7 +1373,8 @@ function openBlockModal(scheduleId, block = null) {
   populateSolarSelects(
     block?.solar_rule?.battery_entity_id || "",
     block?.solar_rule?.power_entity_id || "",
-    block?.solar_rule?.weather_entity_id || ""
+    block?.solar_rule?.weather_entity_id || "",
+    block?.solar_rule?.voltage_entity_id || ""
   );
   document.getElementById("blockSolarBattOnInput").value = block?.solar_rule?.battery_on_pct ?? 95;
   document.getElementById("blockSolarBattOffInput").value = block?.solar_rule?.battery_off_pct ?? 85;
@@ -1365,6 +1387,7 @@ function openBlockModal(scheduleId, block = null) {
   document.getElementById("blockSolarProbeIntervalInput").value = block?.solar_rule?.probe_interval_minutes ?? 20;
   document.getElementById("blockSolarPartlyCloudyInput").checked =
     block?.solar_rule?.weather_allow_partlycloudy !== false;
+  document.getElementById("blockSolarVoltageMinInput").value = block?.solar_rule?.voltage_min_v ?? 250;
   updateSolarRuleUI();
 
   const hasCond = Boolean(block?.condition_rule?.enabled);
@@ -1811,8 +1834,9 @@ function initEventListeners() {
     if (document.getElementById("blockSolarEnabledInput").checked) {
       const battId = document.getElementById("blockSolarBatterySelect").value || null;
       const powerId = document.getElementById("blockSolarPowerSelect").value || null;
-      if (!battId && !powerId) {
-        showToast("Vyber alespoň senzor baterie nebo senzor výkonu FVE", true);
+      const voltId = document.getElementById("blockSolarVoltageSelect").value || null;
+      if (!battId && !powerId && !voltId) {
+        showToast("Vyber alespoň senzor baterie, výkonu nebo napětí FVE", true);
         return;
       }
       solar_rule = {
@@ -1836,6 +1860,8 @@ function initEventListeners() {
         ),
         weather_entity_id: document.getElementById("blockSolarWeatherSelect").value || null,
         weather_allow_partlycloudy: document.getElementById("blockSolarPartlyCloudyInput").checked,
+        voltage_entity_id: voltId,
+        voltage_min_v: Number(document.getElementById("blockSolarVoltageMinInput").value) || 250,
       };
     }
 
